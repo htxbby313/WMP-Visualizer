@@ -109,6 +109,7 @@ export interface ProviderConnectionInfo {
 }
 
 export interface PlatformStatusResponse {
+  sessionToken?: string | null;
   spotify: ProviderConnectionInfo;
   soundcloud: ProviderConnectionInfo;
 }

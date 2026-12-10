@@ -50,7 +50,10 @@ export function PlaylistDrawer({
     try {
       const headers: Record<string, string> = {};
       if (sessionToken) headers.Authorization = `Bearer ${sessionToken}`;
-      const resp = await fetch(`/api/spotify/search?q=${encodeURIComponent(q)}`, { headers });
+      const resp = await fetch(`/api/spotify/search?q=${encodeURIComponent(q)}`, {
+        credentials: 'include',
+        headers,
+      });
       const data = (await resp.json()) as { tracks?: Track[]; error?: string };
       if (!resp.ok) {
         if (resp.status === 401) {

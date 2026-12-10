@@ -13,6 +13,7 @@ const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
 const app = express();
+app.set('trust proxy', 1);
 
 // If Discord's Activity proxy ever forwards a leading /.proxy prefix, normalize it cleanly
 app.use((req, _res, next) => {
@@ -1251,6 +1252,99 @@ interface PendingExchange {
 const sessions = new Map<string, UserSession>();
 const oauthStates = new Map<string, PendingAuthState>();
 const pendingExchanges = new Map<string, PendingExchange>();
+const spotifyAudioFeaturesCache = new Map<
+  string,
+  { tempo: number; energy: number; danceability: number; valence: number } | null
+>();
+
+const SESSION_COOKIE_NAME = 'wmp_oauth_session';
+const SESSION_COOKIE_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
+
+function getSessionEncryptionKey(): Buffer {
+  const seed =
+    process.env.SESSION_SECRET?.trim() ||
+    process.env.SPOTIFY_CLIENT_SECRET?.trim() ||
+    process.env.SPOTIFY_CLIENT_ID?.trim() ||
+    process.env.DISCORD_CLIENT_SECRET?.trim() ||
+    'wmp-visualizer-persistent-session-key-v1';
+  return crypto.createHash('sha256').update(`wmp-session-aes:${seed}`, 'utf8').digest();
+}
+
+function sealUserSession(session: UserSession): string {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', getSessionEncryptionKey(), iv);
+  const payload = JSON.stringify({
+    id: session.id,
+    createdAt: session.createdAt,
+    providers: session.providers,
+  });
+  const encrypted = Buffer.concat([cipher.update(payload, 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `v1.${iv.toString('base64url')}.${tag.toString('base64url')}.${encrypted.toString('base64url')}`;
+}
+
+function unsealUserSession(sealed: string): UserSession | null {
+  if (!sealed.startsWith('v1.')) return null;
+  const parts = sealed.split('.');
+  if (parts.length !== 4) return null;
+  try {
+    const iv = Buffer.from(parts[1], 'base64url');
+    const tag = Buffer.from(parts[2], 'base64url');
+    const ciphertext = Buffer.from(parts[3], 'base64url');
+    if (iv.length !== 12 || tag.length !== 16) return null;
+    const decipher = crypto.createDecipheriv('aes-256-gcm', getSessionEncryptionKey(), iv);
+    decipher.setAuthTag(tag);
+    const decrypted = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8');
+    const parsed = JSON.parse(decrypted) as Partial<UserSession>;
+    if (!parsed || typeof parsed.id !== 'string' || !parsed.providers || typeof parsed.providers !== 'object') {
+      return null;
+    }
+    return {
+      id: parsed.id,
+      createdAt: typeof parsed.createdAt === 'number' ? parsed.createdAt : Date.now(),
+      providers: parsed.providers,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function readCookieValue(req: Request, name: string): string | null {
+  const raw = req.headers.cookie;
+  if (!raw) return null;
+  for (const part of raw.split(';')) {
+    const eq = part.indexOf('=');
+    if (eq === -1) continue;
+    const k = part.slice(0, eq).trim();
+    if (k === name) {
+      try {
+        return decodeURIComponent(part.slice(eq + 1).trim());
+      } catch {
+        return part.slice(eq + 1).trim();
+      }
+    }
+  }
+  return null;
+}
+
+function setSessionCookie(res: Response, sealedToken: string): void {
+  res.cookie(SESSION_COOKIE_NAME, sealedToken, {
+    httpOnly: true,
+    secure: true,
+    sameSite: 'none',
+    path: '/',
+    maxAge: SESSION_COOKIE_MAX_AGE_MS,
+  });
+}
+
+function clearSessionCookie(res: Response): void {
+  res.clearCookie(SESSION_COOKIE_NAME, {
+    httpOnly: true,
+    secure: true,
+    sameSite: 'none',
+    path: '/',
+  });
+}
 
 function getAppBaseUrl(req?: Request): string {
   if (req) {
@@ -1299,19 +1393,54 @@ function cleanupExpiredMaps(): void {
 
 setInterval(cleanupExpiredMaps, 5 * 60 * 1000).unref();
 
+function resolveSessionFromRawToken(rawToken: string | null | undefined): UserSession | null {
+  if (!rawToken) return null;
+  const trimmed = rawToken.trim();
+  if (!trimmed) return null;
+
+  const direct = sessions.get(trimmed);
+  if (direct) return direct;
+
+  if (trimmed.startsWith('v1.')) {
+    const unsealed = unsealUserSession(trimmed);
+    if (!unsealed) return null;
+    const existing = sessions.get(unsealed.id);
+    if (existing) {
+      // Merge any providers present in the sealed token that aren't in memory yet
+      if (unsealed.providers.spotify && !existing.providers.spotify) {
+        existing.providers.spotify = unsealed.providers.spotify;
+      }
+      if (unsealed.providers.soundcloud && !existing.providers.soundcloud) {
+        existing.providers.soundcloud = unsealed.providers.soundcloud;
+      }
+      return existing;
+    }
+    if (sessions.size >= 5000) {
+      const oldestKey = sessions.keys().next().value;
+      if (oldestKey) sessions.delete(oldestKey);
+    }
+    sessions.set(unsealed.id, unsealed);
+    return unsealed;
+  }
+
+  return null;
+}
+
 function getSessionFromRequest(req: Request): UserSession | null {
   const authHeader = req.headers.authorization;
-  if (!authHeader || !authHeader.startsWith('Bearer ')) {
-    return null;
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    const fromHeader = resolveSessionFromRawToken(authHeader.slice(7));
+    if (fromHeader) return fromHeader;
   }
-  const token = authHeader.slice(7).trim();
-  if (!token) return null;
-  return sessions.get(token) ?? null;
+  const fromCookie = resolveSessionFromRawToken(readCookieValue(req, SESSION_COOKIE_NAME));
+  if (fromCookie) return fromCookie;
+  return null;
 }
 
 function createOrGetSession(existingToken?: string): UserSession {
-  if (existingToken && sessions.has(existingToken)) {
-    return sessions.get(existingToken)!;
+  const existing = resolveSessionFromRawToken(existingToken);
+  if (existing) {
+    return existing;
   }
   const id = crypto.randomBytes(32).toString('hex');
   const session: UserSession = {
@@ -1443,30 +1572,53 @@ async function refreshSpotifyToken(tokens: ProviderTokens): Promise<ProviderToke
   return tokens;
 }
 
-async function getValidSpotifyToken(session: UserSession): Promise<string | null> {
+async function getValidSpotifyToken(session: UserSession, res?: Response): Promise<string | null> {
   const tokens = session.providers.spotify;
   if (!tokens) return null;
   if (Date.now() >= tokens.expiresAt) {
     const refreshed = await refreshSpotifyToken(tokens);
     if (!refreshed) return null;
+    if (res) {
+      const updatedSeal = sealUserSession(session);
+      setSessionCookie(res, updatedSeal);
+      res.setHeader('X-WMP-Session', updatedSeal);
+    }
   }
   return tokens.accessToken;
 }
 
 // --- Platform Configuration & Session Status ---
 
-app.get('/api/platforms/status', (req: Request, res: Response) => {
+app.get('/api/platforms/status', async (req: Request, res: Response) => {
   const session = getSessionFromRequest(req);
   const spotifyConfigured = Boolean(process.env.SPOTIFY_CLIENT_ID?.trim());
   const soundcloudConfigured = Boolean(
     process.env.SOUNDCLOUD_CLIENT_ID?.trim() && process.env.SOUNDCLOUD_CLIENT_SECRET?.trim(),
   );
 
+  // Proactively validate & silently refresh Spotify token if near expiry so status stays accurate
+  let spotifyConnected = false;
+  if (session?.providers.spotify) {
+    const validToken = await getValidSpotifyToken(session, res);
+    if (validToken) {
+      spotifyConnected = true;
+    } else {
+      delete session.providers.spotify;
+    }
+  }
+
+  const hasAnyProvider = Boolean(spotifyConnected || session?.providers.soundcloud);
+  const sealedSession = session && hasAnyProvider ? sealUserSession(session) : null;
+  if (sealedSession) {
+    setSessionCookie(res, sealedSession);
+  }
+
   res.json({
+    sessionToken: sealedSession,
     spotify: {
       configured: spotifyConfigured,
-      connected: Boolean(session?.providers.spotify),
-      profile: session?.providers.spotify?.profile ?? null,
+      connected: spotifyConnected,
+      profile: spotifyConnected ? (session?.providers.spotify?.profile ?? null) : null,
       callbackUrl: getCallbackUrl('spotify', req),
       requiredEnvVars: ['SPOTIFY_CLIENT_ID'],
     },
@@ -1522,7 +1674,6 @@ app.get('/api/auth/:provider/url', (req: Request, res: Response) => {
       scope: SPOTIFY_SCOPES,
       code_challenge_method: 'S256',
       code_challenge: pkce.challenge,
-      show_dialog: 'true',
     });
 
     res.json({
@@ -1616,7 +1767,7 @@ async function handleSpotifyCallback(req: Request, res: Response): Promise<void>
       } catch {
         // Keep default reason
       }
-      res.status(502).send(renderPopupResultHtml({ ok: false, provider: 'spotify', error: reason }));
+      res.status(400).send(renderPopupResultHtml({ ok: false, provider: 'spotify', error: reason }));
       return;
     }
 
@@ -1662,11 +1813,14 @@ async function handleSpotifyCallback(req: Request, res: Response): Promise<void>
       profile,
     };
 
+    const sealed = sealUserSession(session);
+    setSessionCookie(res, sealed);
+
     const exchangeId = crypto.randomBytes(24).toString('hex');
     pendingExchanges.set(exchangeId, {
       sessionId: session.id,
       provider: 'spotify',
-      expiresAt: Date.now() + 45_000,
+      expiresAt: Date.now() + 90_000,
     });
 
     res.send(renderPopupResultHtml({ ok: true, provider: 'spotify', exchangeId }));
@@ -1720,7 +1874,7 @@ async function handleSoundCloudCallback(req: Request, res: Response): Promise<vo
     });
 
     if (!tokenResp.ok) {
-      res.status(502).send(renderPopupResultHtml({ ok: false, provider: 'soundcloud', error: 'Token exchange failed' }));
+      res.status(400).send(renderPopupResultHtml({ ok: false, provider: 'soundcloud', error: 'Token exchange failed' }));
       return;
     }
 
@@ -1755,11 +1909,14 @@ async function handleSoundCloudCallback(req: Request, res: Response): Promise<vo
       profile,
     };
 
+    const sealed = sealUserSession(session);
+    setSessionCookie(res, sealed);
+
     const exchangeId = crypto.randomBytes(24).toString('hex');
     pendingExchanges.set(exchangeId, {
       sessionId: session.id,
       provider: 'soundcloud',
-      expiresAt: Date.now() + 45_000,
+      expiresAt: Date.now() + 90_000,
     });
 
     res.send(renderPopupResultHtml({ ok: true, provider: 'soundcloud', exchangeId }));
@@ -1796,8 +1953,11 @@ app.post('/api/auth/session/claim', (req: Request, res: Response) => {
     return;
   }
 
+  const sealed = sealUserSession(session);
+  setSessionCookie(res, sealed);
+
   res.json({
-    sessionToken: session.id,
+    sessionToken: sealed,
     provider: entry.provider,
     profile: session.providers[entry.provider]?.profile ?? null,
   });
@@ -1809,7 +1969,15 @@ app.post('/api/auth/:provider/disconnect', (req: Request, res: Response) => {
   if (session && (provider === 'spotify' || provider === 'soundcloud')) {
     delete session.providers[provider];
   }
-  res.json({ ok: true });
+  const hasRemaining = Boolean(session?.providers.spotify || session?.providers.soundcloud);
+  if (session && hasRemaining) {
+    const sealed = sealUserSession(session);
+    setSessionCookie(res, sealed);
+    res.json({ ok: true, sessionToken: sealed });
+  } else {
+    clearSessionCookie(res);
+    res.json({ ok: true, sessionToken: null });
+  }
 });
 
 // --- Spotify Live Playback & Audio Features Proxy ---
@@ -1821,7 +1989,7 @@ app.get('/api/spotify/now-playing', async (req: Request, res: Response) => {
     return;
   }
 
-  const token = await getValidSpotifyToken(session);
+  const token = await getValidSpotifyToken(session, res);
   if (!token) {
     res.status(401).json({ error: 'Spotify session expired.' });
     return;
@@ -1863,29 +2031,38 @@ app.get('/api/spotify/now-playing', async (req: Request, res: Response) => {
     }
 
     let audioFeatures: { tempo: number; energy: number; danceability: number; valence: number } | null = null;
-    try {
-      const featResp = await fetch(
-        `https://api.spotify.com/v1/audio-features/${encodeURIComponent(playback.item.id)}`,
-        { headers: { Authorization: `Bearer ${token}` } },
-      );
-      if (featResp.ok) {
-        const feat = (await featResp.json()) as {
-          tempo?: number;
-          energy?: number;
-          danceability?: number;
-          valence?: number;
-        };
-        if (typeof feat.tempo === 'number') {
-          audioFeatures = {
-            tempo: feat.tempo,
-            energy: feat.energy ?? 0.65,
-            danceability: feat.danceability ?? 0.6,
-            valence: feat.valence ?? 0.5,
+    if (spotifyAudioFeaturesCache.has(playback.item.id)) {
+      audioFeatures = spotifyAudioFeaturesCache.get(playback.item.id) ?? null;
+    } else {
+      try {
+        const featResp = await fetch(
+          `https://api.spotify.com/v1/audio-features/${encodeURIComponent(playback.item.id)}`,
+          { headers: { Authorization: `Bearer ${token}` } },
+        );
+        if (featResp.ok) {
+          const feat = (await featResp.json()) as {
+            tempo?: number;
+            energy?: number;
+            danceability?: number;
+            valence?: number;
           };
+          if (typeof feat.tempo === 'number') {
+            audioFeatures = {
+              tempo: feat.tempo,
+              energy: feat.energy ?? 0.65,
+              danceability: feat.danceability ?? 0.6,
+              valence: feat.valence ?? 0.5,
+            };
+          }
         }
+      } catch {
+        // Audio features are optional
       }
-    } catch {
-      // Audio features are optional
+      if (spotifyAudioFeaturesCache.size >= 500) {
+        const oldest = spotifyAudioFeaturesCache.keys().next().value;
+        if (oldest) spotifyAudioFeaturesCache.delete(oldest);
+      }
+      spotifyAudioFeaturesCache.set(playback.item.id, audioFeatures);
     }
 
     res.json({
@@ -1917,7 +2094,7 @@ app.post('/api/spotify/control', async (req: Request, res: Response) => {
     return;
   }
 
-  const token = await getValidSpotifyToken(session);
+  const token = await getValidSpotifyToken(session, res);
   if (!token) {
     res.status(401).json({ error: 'Spotify session expired.' });
     return;
@@ -1961,7 +2138,7 @@ app.get('/api/spotify/sdk-token', async (req: Request, res: Response) => {
     res.status(401).json({ error: 'Not connected to Spotify.' });
     return;
   }
-  const token = await getValidSpotifyToken(session);
+  const token = await getValidSpotifyToken(session, res);
   if (!token) {
     res.status(401).json({ error: 'Spotify session expired.' });
     return;
@@ -2010,7 +2187,7 @@ app.get('/api/spotify/search', async (req: Request, res: Response) => {
   }
 
   const session = getSessionFromRequest(req);
-  let token = session ? await getValidSpotifyToken(session) : null;
+  let token = session ? await getValidSpotifyToken(session, res) : null;
   if (!token) {
     token = await getSpotifyAppAccessToken();
   }
@@ -2081,7 +2258,7 @@ app.get('/api/spotify/playlists', async (req: Request, res: Response) => {
     res.status(401).json({ error: 'Not connected to Spotify.' });
     return;
   }
-  const token = await getValidSpotifyToken(session);
+  const token = await getValidSpotifyToken(session, res);
   if (!token) {
     res.status(401).json({ error: 'Spotify session expired.' });
     return;
@@ -2128,7 +2305,7 @@ app.get('/api/spotify/playlists/:playlistId/tracks', async (req: Request, res: R
     res.status(401).json({ error: 'Not connected to Spotify.' });
     return;
   }
-  const token = await getValidSpotifyToken(session);
+  const token = await getValidSpotifyToken(session, res);
   if (!token) {
     res.status(401).json({ error: 'Spotify session expired.' });
     return;
@@ -2161,7 +2338,7 @@ app.post('/api/spotify/play-uri', async (req: Request, res: Response) => {
     res.status(401).json({ error: 'Not connected to Spotify.' });
     return;
   }
-  const token = await getValidSpotifyToken(session);
+  const token = await getValidSpotifyToken(session, res);
   if (!token) {
     res.status(401).json({ error: 'Spotify session expired.' });
     return;
@@ -2388,7 +2565,7 @@ app.post('/api/resolve-link', async (req: Request, res: Response) => {
 
   const host = parsed.hostname.toLowerCase();
   const session = getSessionFromRequest(req);
-  const spotifyToken = session ? await getValidSpotifyToken(session) : null;
+  const spotifyToken = session ? await getValidSpotifyToken(session, res) : null;
 
   try {
     // 1. Spotify (single track OR full playlist / album unpacking)

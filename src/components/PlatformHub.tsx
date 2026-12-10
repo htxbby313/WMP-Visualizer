@@ -124,6 +124,7 @@ export function PlatformHub({
       if (sessionToken) headers.Authorization = `Bearer ${sessionToken}`;
       const resp = await fetch('/api/resolve-link', {
         method: 'POST',
+        credentials: 'include',
         headers,
         body: JSON.stringify({ url: trimmed }),
       });
@@ -218,7 +219,10 @@ export function PlatformHub({
     try {
       const headers: Record<string, string> = {};
       if (sessionToken) headers.Authorization = `Bearer ${sessionToken}`;
-      const resp = await fetch(`/api/spotify/search?q=${encodeURIComponent(q)}`, { headers });
+      const resp = await fetch(`/api/spotify/search?q=${encodeURIComponent(q)}`, {
+        credentials: 'include',
+        headers,
+      });
       const data = (await resp.json()) as { tracks?: Track[]; error?: string };
       if (!resp.ok) {
         setSpotifyDirError(data.error || 'Could not search Spotify right now.');
@@ -596,8 +600,8 @@ export function PlatformHub({
                 </p>
                 <p className="text-xs text-slate-400 truncate">
                   {spotifyNowPlaying?.active && spotifyNowPlaying.track
-                    ? spotifyNowPlaying.track.artist
-                    : 'Play a song in Spotify, then click Refresh'}
+                    ? `${spotifyNowPlaying.track.artist} · Auto-synced${spotifyNowPlaying.deviceName ? ` (${spotifyNowPlaying.deviceName})` : ''}`
+                    : 'Auto-sync active — start playing on Spotify (PC, phone, or web) and it follows automatically'}
                 </p>
               </div>
             </div>

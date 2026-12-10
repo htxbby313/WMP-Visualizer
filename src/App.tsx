@@ -115,8 +115,26 @@ export default function App() {
   const [preamp, setPreamp] = useState(0);
   const [eqBands, setEqBands] = useState<number[]>(new Array(10).fill(0));
 
-  // OAuth Session Token kept strictly in React memory
-  const [sessionToken, setSessionToken] = useState<string | null>(null);
+  // Persistent OAuth Session Token (AES-256-GCM sealed by server so it survives reloads & restarts)
+  const [sessionToken, setSessionTokenState] = useState<string | null>(() => {
+    try {
+      return window.localStorage.getItem('wmp_oauth_session_v1');
+    } catch {
+      return null;
+    }
+  });
+  const persistSessionToken = useCallback((nextToken: string | null) => {
+    setSessionTokenState(nextToken);
+    try {
+      if (nextToken) {
+        window.localStorage.setItem('wmp_oauth_session_v1', nextToken);
+      } else {
+        window.localStorage.removeItem('wmp_oauth_session_v1');
+      }
+    } catch {
+      // Ignore storage restrictions
+    }
+  }, []);
   const [platformStatus, setPlatformStatus] = useState<PlatformStatusResponse | null>(null);
   const [spotifyNowPlaying, setSpotifyNowPlaying] = useState<SpotifyNowPlaying | null>(null);
   const [spotifyPlaylists, setSpotifyPlaylists] = useState<SpotifyPlaylistSummary[]>([]);
@@ -124,6 +142,14 @@ export default function App() {
   const [importingPlaylistId, setImportingPlaylistId] = useState<string | null>(null);
   const [spotifyWebPlayerReady, setSpotifyWebPlayerReady] = useState(false);
   const spotifyDeviceIdRef = useRef<string | null>(null);
+  const spotifyExternalSyncRef = useRef(false);
+  const spotifyBootstrappedRef = useRef(false);
+  const inputKindRef = useRef<AudioInputKind>(inputKind);
+  inputKindRef.current = inputKind;
+  const currentTrackRef = useRef<Track>(currentTrack);
+  currentTrackRef.current = currentTrack;
+  const currentSecRef = useRef<number>(currentSec);
+  currentSecRef.current = currentSec;
 
   // Keep browser URL synced for direct /terms and /privacy routes (e.g. Discord / Spotify review links)
   const navigateTo = useCallback((nextView: NavView) => {
@@ -488,56 +514,117 @@ export default function App() {
     }
   }, [skinId, visualizerMode, visualizerColorId, customColorHex, activeEqPresetId]);
 
-  const refreshPlatformStatus = useCallback(
-    async (tokenOverride?: string | null) => {
-      const token = tokenOverride !== undefined ? tokenOverride : sessionToken;
-      try {
-        const resp = await fetch('/api/platforms/status', {
-          headers: token ? { Authorization: `Bearer ${token}` } : undefined,
-        });
-        if (resp.ok) {
-          const data = (await resp.json()) as PlatformStatusResponse;
-          setPlatformStatus(data);
-        }
-      } catch {
-        // Offline or server restarting
+  const captureRefreshedSessionHeader = useCallback(
+    (resp: Response) => {
+      const updated = resp.headers.get('X-WMP-Session');
+      if (updated && updated.startsWith('v1.')) {
+        persistSessionToken(updated);
       }
     },
-    [sessionToken],
+    [persistSessionToken],
   );
 
-  useEffect(() => {
-    void refreshPlatformStatus();
-  }, [refreshPlatformStatus]);
+  const applySpotifyNowPlayingToDeck = useCallback((np: SpotifyNowPlaying, force = false) => {
+    if (!np.active || !np.track) {
+      if (inputKindRef.current === 'spotify-sync' && spotifyExternalSyncRef.current && isPlayingRef.current) {
+        setIsPlaying(false);
+      }
+      return;
+    }
+
+    // Do not interrupt live tab/mic capture or an actively playing local/synth/Apple preview track unless forced
+    const activeInput = inputKindRef.current;
+    const isLocallyPlayingOther =
+      activeInput === 'tab-capture' ||
+      activeInput === 'mic-capture' ||
+      (isPlayingRef.current && activeInput !== 'spotify-sync');
+    if (!force && isLocallyPlayingOther) {
+      return;
+    }
+
+    // If paused on an idle demo track and Spotify is also paused, wait until Spotify plays (unless forced)
+    if (!force && !np.isPlaying && activeInput !== 'spotify-sync') {
+      return;
+    }
+
+    const bpm = np.audioFeatures?.tempo ?? 120;
+    const energy = np.audioFeatures?.energy ?? 0.72;
+    const danceability = np.audioFeatures?.danceability ?? 0.68;
+    const trackId = `sp-${np.track.id}`;
+    const syncedDurationSec = Math.max(1, Math.round(np.track.durationMs / 1000));
+    const syncedProgressSec = Math.max(0, (np.progressMs ?? 0) / 1000);
+    const isTrackChanged = currentTrackRef.current.id !== trackId;
+
+    const isExternalDevice = !spotifyDeviceIdRef.current || np.deviceName !== 'WMP Visualizer Web Deck';
+    spotifyExternalSyncRef.current = isExternalDevice;
+
+    if (np.isPlaying) {
+      if (activeInput !== 'spotify-sync' || isTrackChanged) {
+        audioEngine.stopAllPlayback();
+      }
+      audioEngine.setSpotifySyncPulse(true, bpm, energy, danceability);
+      setInputKind('spotify-sync');
+      setIsPlaying(true);
+    } else if (activeInput === 'spotify-sync' || force) {
+      setInputKind('spotify-sync');
+      setIsPlaying(false);
+    }
+
+    setDurationSec(syncedDurationSec);
+    if (isTrackChanged || force || Math.abs(currentSecRef.current - syncedProgressSec) > 2.2) {
+      setCurrentSec(syncedProgressSec);
+    }
+
+    if (isTrackChanged || force) {
+      setCurrentTrack({
+        id: trackId,
+        title: np.track.title,
+        artist: np.track.artist,
+        album: np.track.album,
+        durationSec: syncedDurationSec,
+        platform: 'spotify',
+        artworkUrl: np.track.artworkUrl,
+        externalUrl: np.track.externalUrl,
+        bpm: Math.round(bpm),
+      });
+    }
+  }, []);
 
   const refreshSpotifyNowPlaying = useCallback(
-    async (tokenOverride?: string | null) => {
+    async (tokenOverride?: string | null, autoApply = true) => {
       const token = tokenOverride !== undefined ? tokenOverride : sessionToken;
-      if (!token) return;
       try {
         const resp = await fetch('/api/spotify/now-playing', {
-          headers: { Authorization: `Bearer ${token}` },
+          credentials: 'include',
+          headers: token ? { Authorization: `Bearer ${token}` } : undefined,
         });
+        captureRefreshedSessionHeader(resp);
         if (resp.ok) {
           const data = (await resp.json()) as SpotifyNowPlaying;
           setSpotifyNowPlaying(data);
+          if (autoApply) {
+            applySpotifyNowPlayingToDeck(data, false);
+          }
+          return data;
         }
       } catch {
         // Ignore transient network errors
       }
+      return null;
     },
-    [sessionToken],
+    [sessionToken, captureRefreshedSessionHeader, applySpotifyNowPlayingToDeck],
   );
 
   const refreshSpotifyPlaylists = useCallback(
     async (tokenOverride?: string | null) => {
       const token = tokenOverride !== undefined ? tokenOverride : sessionToken;
-      if (!token) return;
       setLoadingSpotifyPlaylists(true);
       try {
         const resp = await fetch('/api/spotify/playlists', {
-          headers: { Authorization: `Bearer ${token}` },
+          credentials: 'include',
+          headers: token ? { Authorization: `Bearer ${token}` } : undefined,
         });
+        captureRefreshedSessionHeader(resp);
         if (resp.ok) {
           const data = (await resp.json()) as { playlists?: SpotifyPlaylistSummary[] };
           setSpotifyPlaylists(data.playlists ?? []);
@@ -548,36 +635,96 @@ export default function App() {
         setLoadingSpotifyPlaylists(false);
       }
     },
-    [sessionToken],
+    [sessionToken, captureRefreshedSessionHeader],
   );
 
-  const initSpotifyWebPlayer = useCallback(async (token: string) => {
-    const res = await connectSpotifyWebPlayer(
-      async () => {
-        try {
-          const r = await fetch('/api/spotify/sdk-token', {
-            headers: { Authorization: `Bearer ${token}` },
-          });
-          if (!r.ok) return null;
-          const d = (await r.json()) as { accessToken?: string };
-          return d.accessToken ?? null;
-        } catch {
-          return null;
+  const initSpotifyWebPlayer = useCallback(
+    async (token: string | null) => {
+      const res = await connectSpotifyWebPlayer(
+        async () => {
+          try {
+            const r = await fetch('/api/spotify/sdk-token', {
+              credentials: 'include',
+              headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+            });
+            captureRefreshedSessionHeader(r);
+            if (!r.ok) return null;
+            const d = (await r.json()) as { accessToken?: string };
+            return d.accessToken ?? null;
+          } catch {
+            return null;
+          }
+        },
+        (state) => {
+          setIsPlaying(!state.paused);
+          setCurrentSec(state.positionMs / 1000);
+          if (state.durationMs > 0) {
+            setDurationSec(state.durationMs / 1000);
+          }
+        },
+      );
+      if (res.ok && res.deviceId) {
+        spotifyDeviceIdRef.current = res.deviceId;
+        setSpotifyWebPlayerReady(true);
+      }
+    },
+    [captureRefreshedSessionHeader],
+  );
+
+  const refreshPlatformStatus = useCallback(
+    async (tokenOverride?: string | null) => {
+      const token = tokenOverride !== undefined ? tokenOverride : sessionToken;
+      try {
+        const resp = await fetch('/api/platforms/status', {
+          credentials: 'include',
+          headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+        });
+        captureRefreshedSessionHeader(resp);
+        if (resp.ok) {
+          const data = (await resp.json()) as PlatformStatusResponse;
+          setPlatformStatus(data);
+          if (data.sessionToken && data.sessionToken !== token) {
+            persistSessionToken(data.sessionToken);
+          } else if (!data.spotify.connected && !data.soundcloud.connected && token) {
+            persistSessionToken(null);
+          }
+          if (data.spotify.connected && !spotifyBootstrappedRef.current) {
+            spotifyBootstrappedRef.current = true;
+            const activeTok = data.sessionToken ?? token ?? null;
+            void refreshSpotifyNowPlaying(activeTok, true);
+            void refreshSpotifyPlaylists(activeTok);
+            void initSpotifyWebPlayer(activeTok);
+          } else if (!data.spotify.connected) {
+            spotifyBootstrappedRef.current = false;
+          }
         }
-      },
-      (state) => {
-        setIsPlaying(!state.paused);
-        setCurrentSec(state.positionMs / 1000);
-        if (state.durationMs > 0) {
-          setDurationSec(state.durationMs / 1000);
-        }
-      },
-    );
-    if (res.ok && res.deviceId) {
-      spotifyDeviceIdRef.current = res.deviceId;
-      setSpotifyWebPlayerReady(true);
-    }
-  }, []);
+      } catch {
+        // Offline or server restarting
+      }
+    },
+    [
+      sessionToken,
+      captureRefreshedSessionHeader,
+      persistSessionToken,
+      refreshSpotifyNowPlaying,
+      refreshSpotifyPlaylists,
+      initSpotifyWebPlayer,
+    ],
+  );
+
+  useEffect(() => {
+    void refreshPlatformStatus();
+  }, [refreshPlatformStatus]);
+
+  // Continuously auto-sync with active Spotify playback (Desktop, Mobile, or Web) every 3s
+  useEffect(() => {
+    if (!platformStatus?.spotify.connected) return;
+    const poll = window.setInterval(() => {
+      if (document.visibilityState === 'hidden') return;
+      void refreshSpotifyNowPlaying(undefined, true);
+    }, 3000);
+    return () => window.clearInterval(poll);
+  }, [platformStatus?.spotify.connected, refreshSpotifyNowPlaying]);
 
   const claimedExchangeIdsRef = useRef<Set<string>>(new Set());
 
@@ -598,6 +745,7 @@ export default function App() {
         try {
           const resp = await fetch('/api/auth/session/claim', {
             method: 'POST',
+            credentials: 'include',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ exchangeId: data.exchangeId }),
           });
@@ -610,17 +758,18 @@ export default function App() {
             provider: 'spotify' | 'soundcloud';
             profile?: { displayName?: string } | null;
           };
-          setSessionToken(claimed.sessionToken);
+          persistSessionToken(claimed.sessionToken);
+          spotifyBootstrappedRef.current = claimed.provider === 'spotify';
           await refreshPlatformStatus(claimed.sessionToken);
           if (claimed.provider === 'spotify') {
-            await refreshSpotifyNowPlaying(claimed.sessionToken);
+            await refreshSpotifyNowPlaying(claimed.sessionToken, true);
             void refreshSpotifyPlaylists(claimed.sessionToken);
             void initSpotifyWebPlayer(claimed.sessionToken);
           }
           notify(
             `Connected to ${claimed.provider === 'spotify' ? 'Spotify' : 'SoundCloud'}${
               claimed.profile?.displayName ? ` as ${claimed.profile.displayName}` : ''
-            }.`,
+            }. Auto-sync is now active.`,
           );
         } catch {
           notify('Failed to finalize account connection.');
@@ -659,7 +808,14 @@ export default function App() {
       window.removeEventListener('message', onMessage);
       channel?.close();
     };
-  }, [notify, refreshPlatformStatus, refreshSpotifyNowPlaying, refreshSpotifyPlaylists, initSpotifyWebPlayer]);
+  }, [
+    notify,
+    persistSessionToken,
+    refreshPlatformStatus,
+    refreshSpotifyNowPlaying,
+    refreshSpotifyPlaylists,
+    initSpotifyWebPlayer,
+  ]);
 
   const playRequestIdRef = useRef(0);
 
@@ -684,22 +840,26 @@ export default function App() {
         return;
       }
 
-      // Full-length Spotify Premium playback via Spotify Web Playback SDK when connected
-      if (track.spotifyUri && sessionToken && spotifyDeviceIdRef.current) {
+      // Full-length Spotify Premium playback via Web Playback SDK OR active Spotify app (desktop/phone)
+      if (track.spotifyUri && (sessionToken || platformStatus?.spotify.connected)) {
+        const useWebDevice = Boolean(spotifyDeviceIdRef.current);
         try {
           const resp = await fetch('/api/spotify/play-uri', {
             method: 'POST',
+            credentials: 'include',
             headers: {
               'Content-Type': 'application/json',
-              Authorization: `Bearer ${sessionToken}`,
+              ...(sessionToken ? { Authorization: `Bearer ${sessionToken}` } : {}),
             },
             body: JSON.stringify({
               uri: track.spotifyUri,
-              deviceId: spotifyDeviceIdRef.current,
+              ...(useWebDevice && spotifyDeviceIdRef.current ? { deviceId: spotifyDeviceIdRef.current } : {}),
             }),
           });
+          captureRefreshedSessionHeader(resp);
           if (requestId !== playRequestIdRef.current) return;
           if (resp.ok) {
+            spotifyExternalSyncRef.current = !useWebDevice;
             audioEngine.stopAllPlayback();
             audioEngine.setSpotifySyncPulse(true, track.bpm ?? 120, 0.76, 0.7);
             setInputKind('spotify-sync');
@@ -777,7 +937,7 @@ export default function App() {
       setIsPlaying(false);
       notify('Connect Spotify Premium (or click Listen to Browser Tab) to play this track.');
     },
-    [notify, publishRoomUpdate, sessionToken],
+    [notify, publishRoomUpdate, sessionToken, platformStatus?.spotify.connected, captureRefreshedSessionHeader],
   );
 
   const handleImportTrackList = useCallback(
@@ -801,12 +961,13 @@ export default function App() {
 
   const handleImportSpotifyPlaylist = useCallback(
     async (pl: SpotifyPlaylistSummary) => {
-      if (!sessionToken) return;
       setImportingPlaylistId(pl.id);
       try {
         const resp = await fetch(`/api/spotify/playlists/${encodeURIComponent(pl.id)}/tracks`, {
-          headers: { Authorization: `Bearer ${sessionToken}` },
+          credentials: 'include',
+          headers: sessionToken ? { Authorization: `Bearer ${sessionToken}` } : undefined,
         });
+        captureRefreshedSessionHeader(resp);
         const data = (await resp.json()) as { name?: string; tracks?: Track[]; error?: string };
         if (!resp.ok || !data.tracks || data.tracks.length === 0) {
           notify(data.error || 'Could not load tracks from that Spotify playlist.');
@@ -819,12 +980,42 @@ export default function App() {
         setImportingPlaylistId(null);
       }
     },
-    [sessionToken, handleImportTrackList, notify],
+    [sessionToken, captureRefreshedSessionHeader, handleImportTrackList, notify],
   );
 
   const handleNextRef = useRef<() => void>(() => {});
 
+  const handleSpotifyControl = useCallback(
+    async (action: 'play' | 'pause' | 'next' | 'previous') => {
+      try {
+        const resp = await fetch('/api/spotify/control', {
+          method: 'POST',
+          credentials: 'include',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(sessionToken ? { Authorization: `Bearer ${sessionToken}` } : {}),
+          },
+          body: JSON.stringify({ action }),
+        });
+        captureRefreshedSessionHeader(resp);
+        const data = (await resp.json()) as { ok?: boolean; error?: string };
+        if (!resp.ok) {
+          notify(data.error || 'Spotify playback command failed.');
+        } else {
+          window.setTimeout(() => void refreshSpotifyNowPlaying(undefined, true), 550);
+        }
+      } catch {
+        notify('Could not reach Spotify playback controls.');
+      }
+    },
+    [sessionToken, captureRefreshedSessionHeader, notify, refreshSpotifyNowPlaying],
+  );
+
   const handleNext = useCallback(() => {
+    if (inputKindRef.current === 'spotify-sync' && spotifyExternalSyncRef.current) {
+      void handleSpotifyControl('next');
+      return;
+    }
     if (playlist.length === 0) {
       if (activeRoomId && roomConnected) {
         sendRoomCommand('V!Next');
@@ -843,11 +1034,15 @@ export default function App() {
       } while (nextIdx === idx);
     }
     void playTrack(playlist[nextIdx]);
-  }, [activeRoomId, roomConnected, sendRoomCommand, playlist, repeat, shuffle, currentTrack, playTrack]);
+  }, [activeRoomId, roomConnected, sendRoomCommand, playlist, repeat, shuffle, currentTrack, playTrack, handleSpotifyControl]);
 
   handleNextRef.current = handleNext;
 
   const handlePrev = useCallback(() => {
+    if (inputKindRef.current === 'spotify-sync' && spotifyExternalSyncRef.current) {
+      void handleSpotifyControl('previous');
+      return;
+    }
     if (playlist.length === 0) {
       if (activeRoomId && roomConnected) {
         sendRoomCommand('V!Prev');
@@ -857,7 +1052,7 @@ export default function App() {
     const idx = playlist.findIndex((t) => t.id === currentTrack.id);
     const prevIdx = idx <= 0 ? playlist.length - 1 : idx - 1;
     void playTrack(playlist[prevIdx]);
-  }, [activeRoomId, roomConnected, sendRoomCommand, playlist, currentTrack, playTrack]);
+  }, [activeRoomId, roomConnected, sendRoomCommand, playlist, currentTrack, playTrack, handleSpotifyControl]);
 
   useEffect(() => {
     audioEngine.setCallbacks({
@@ -877,8 +1072,13 @@ export default function App() {
         setCurrentSec((prev) => {
           const next = prev + 0.25;
           if (inputKind === 'spotify-sync' && durationSec > 0 && next >= durationSec) {
-            // Auto-advance when a Spotify Web Player track reaches the end
-            window.setTimeout(() => handleNextRef.current(), 0);
+            if (spotifyExternalSyncRef.current) {
+              // External Spotify app handles its own queue; trigger an immediate sync check
+              window.setTimeout(() => void refreshSpotifyNowPlaying(undefined, true), 300);
+            } else {
+              // Auto-advance when a Spotify Web Player track reaches the end
+              window.setTimeout(() => handleNextRef.current(), 0);
+            }
             return durationSec;
           }
           return next;
@@ -892,7 +1092,7 @@ export default function App() {
       }
     }, 250);
     return () => window.clearInterval(timer);
-  }, [isPlaying, inputKind, durationSec]);
+  }, [isPlaying, inputKind, durationSec, refreshSpotifyNowPlaying]);
 
   const handleStartTabCapture = async () => {
     const res = await audioEngine.startTabAudioCapture();
@@ -945,6 +1145,7 @@ export default function App() {
     const popup = window.open('about:blank', `pulseamp_${provider}_oauth`, 'width=560,height=720');
     try {
       const resp = await fetch(`/api/auth/${provider}/url`, {
+        credentials: 'include',
         headers: sessionToken ? { Authorization: `Bearer ${sessionToken}` } : undefined,
       });
       const data = (await resp.json()) as {
@@ -964,6 +1165,14 @@ export default function App() {
 
       if (popup && !popup.closed) {
         popup.location.href = data.url;
+        // Fallback poll on popup close in case COOP severs window.opener
+        const closePoll = window.setInterval(() => {
+          if (popup.closed) {
+            window.clearInterval(closePoll);
+            void refreshPlatformStatus();
+          }
+        }, 600);
+        window.setTimeout(() => window.clearInterval(closePoll), 180_000);
       } else {
         notify('Browser blocked the sign-in popup. Allow popups for this site and try again.');
       }
@@ -974,74 +1183,41 @@ export default function App() {
   };
 
   const handleDisconnectOAuth = async (provider: 'spotify' | 'soundcloud') => {
-    if (sessionToken) {
-      await fetch(`/api/auth/${provider}/disconnect`, {
+    try {
+      const resp = await fetch(`/api/auth/${provider}/disconnect`, {
         method: 'POST',
-        headers: { Authorization: `Bearer ${sessionToken}` },
-      }).catch(() => {});
+        credentials: 'include',
+        headers: sessionToken ? { Authorization: `Bearer ${sessionToken}` } : undefined,
+      });
+      if (resp.ok) {
+        const data = (await resp.json()) as { sessionToken?: string | null };
+        persistSessionToken(data.sessionToken ?? null);
+      }
+    } catch {
+      // Ignore transient errors
     }
     if (provider === 'spotify') {
+      spotifyBootstrappedRef.current = false;
+      spotifyExternalSyncRef.current = false;
       setSpotifyNowPlaying(null);
       setSpotifyPlaylists([]);
       setSpotifyWebPlayerReady(false);
       spotifyDeviceIdRef.current = null;
       disconnectSpotifyWebPlayer();
     }
-    await refreshPlatformStatus();
+    await refreshPlatformStatus(null);
     notify(`Disconnected ${provider === 'spotify' ? 'Spotify' : 'SoundCloud'}.`);
   };
 
-  const handleSpotifyControl = async (action: 'play' | 'pause' | 'next' | 'previous') => {
-    if (!sessionToken) return;
-    try {
-      const resp = await fetch('/api/spotify/control', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${sessionToken}`,
-        },
-        body: JSON.stringify({ action }),
-      });
-      const data = (await resp.json()) as { ok?: boolean; error?: string };
-      if (!resp.ok) {
-        notify(data.error || 'Spotify playback command failed.');
-      } else {
-        window.setTimeout(() => void refreshSpotifyNowPlaying(), 600);
-      }
-    } catch {
-      notify('Could not reach Spotify playback controls.');
-    }
-  };
-
-  const handleSyncSpotifyVisualizer = () => {
-    const np = spotifyNowPlaying;
+  const handleSyncSpotifyVisualizer = async () => {
+    const np = (await refreshSpotifyNowPlaying(undefined, false)) ?? spotifyNowPlaying;
     if (!np?.active || !np.track) {
-      notify('No active Spotify track detected. Start playing on Spotify and click Refresh.');
+      notify('No active Spotify track detected. Start playing on Spotify — WMP Visualizer will sync automatically.');
       return;
     }
-    const bpm = np.audioFeatures?.tempo ?? 120;
-    const energy = np.audioFeatures?.energy ?? 0.72;
-    const danceability = np.audioFeatures?.danceability ?? 0.68;
-    audioEngine.setSpotifySyncPulse(true, bpm, energy, danceability);
-    setInputKind('spotify-sync');
-    setIsPlaying(true);
-    const syncedDurationSec = Math.round(np.track.durationMs / 1000);
-    const syncedProgressSec = Math.round((np.progressMs ?? 0) / 1000);
-    setDurationSec(syncedDurationSec);
-    setCurrentSec(syncedProgressSec);
-    setCurrentTrack({
-      id: `sp-${np.track.id}`,
-      title: np.track.title,
-      artist: np.track.artist,
-      album: np.track.album,
-      durationSec: syncedDurationSec,
-      platform: 'spotify',
-      artworkUrl: np.track.artworkUrl,
-      externalUrl: np.track.externalUrl,
-      bpm: Math.round(bpm),
-    });
+    applySpotifyNowPlayingToDeck(np, true);
     setNavView('deck');
-    notify(`Synced visualizer tempo to Spotify (${Math.round(bpm)} BPM).`);
+    notify(`Synced visualizer to Spotify (${Math.round(np.audioFeatures?.tempo ?? 120)} BPM).`);
   };
 
   const handleTogglePlay = async () => {
@@ -1049,12 +1225,21 @@ export default function App() {
       handleStopCapture();
       return;
     }
-    if (inputKind === 'spotify-sync' && spotifyDeviceIdRef.current) {
-      await toggleSpotifyWebPause();
-      const next = !isPlaying;
-      setIsPlaying(next);
-      publishRoomUpdate({ isPlaying: next });
-      return;
+    if (inputKind === 'spotify-sync') {
+      if (spotifyExternalSyncRef.current) {
+        const next = !isPlaying;
+        setIsPlaying(next);
+        publishRoomUpdate({ isPlaying: next });
+        void handleSpotifyControl(next ? 'play' : 'pause');
+        return;
+      }
+      if (spotifyDeviceIdRef.current) {
+        await toggleSpotifyWebPause();
+        const next = !isPlaying;
+        setIsPlaying(next);
+        publishRoomUpdate({ isPlaying: next });
+        return;
+      }
     }
     if (!isPlaying && currentSec === 0 && currentTrack.platform === 'synth' && currentTrack.synthPresetId) {
       audioEngine.playSynth(currentTrack.synthPresetId, currentTrack.durationSec);

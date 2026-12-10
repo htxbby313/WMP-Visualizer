@@ -537,16 +537,9 @@ export class RetroVisualizerRenderer {
     this.symmetrySmooth += (this.symmetryTarget - this.symmetrySmooth) * 0.025;
     this.spinDir += (this.spinDirTarget - this.spinDir) * 0.045;
 
-    // Wandering Lissajous focal point (moves smoothly across canvas during wandering scenes, centers on drop scenes)
-    const wanderGain = reducedMotion
-      ? 0.06
-      : 0.12 + this.morphWeights[1] * 0.42 + this.morphWeights[3] * 0.28 + this.smoothMid * 0.1;
-    const targetFocalX =
-      Math.sin(this.flowTime * 0.62) * Math.cos(this.flowTime * 0.27) * wanderGain;
-    const targetFocalY =
-      Math.sin(this.flowTime * 0.48 + 1.1) * Math.cos(this.flowTime * 0.34) * wanderGain * 0.82;
-    this.focalX += (targetFocalX - this.focalX) * 0.055;
-    this.focalY += (targetFocalY - this.focalY) * 0.055;
+    // Keep focal point anchored cleanly at screen center (no sweeping/wandering)
+    this.focalX = 0;
+    this.focalY = 0;
 
     // Expressive non-linear swirl momentum & flow clock
     const targetSwirl = reducedMotion
@@ -703,8 +696,8 @@ export class RetroVisualizerRenderer {
     const rot =
       this.spinDir * (0.011 + this.smoothMid * 0.018 + this.beatPunch * 0.016) * (0.4 + 0.6 * Math.sin(this.flowTime * 0.45)) +
       (implode * 0.022 - sweep * 0.008) * this.spinDir;
-    const driftX = Math.sin(this.flowTime * 0.85) * (2.2 + sweep * 4.5);
-    const driftY = Math.cos(this.flowTime * 0.68) * (2.2 + sweep * 3.8);
+    const driftX = Math.sin(this.flowTime * 0.85) * 0.9;
+    const driftY = Math.cos(this.flowTime * 0.68) * 0.9;
 
     this.applyLiquidFeedback(ctx, w, h, baseZoom, rot, driftX, driftY, 0.925, reducedMotion, ox, oy);
 
@@ -971,9 +964,9 @@ export class RetroVisualizerRenderer {
       ? 0.003
       : 0.011 + this.smoothBass * 0.034 + this.beatPunch * 0.026;
 
-    // Dramatic banking rollercoaster tunnel path
-    const bankAmpX = w * (0.24 + this.morphWeights[1] * 0.14 + this.smoothMid * 0.08);
-    const bankAmpY = h * (0.2 + this.morphWeights[3] * 0.14 + this.smoothBass * 0.06);
+    // Centered tunnel vanishing point with subtle organic depth breathing
+    const bankAmpX = w * 0.035;
+    const bankAmpY = h * 0.03;
     const lobeCount = Math.max(3, Math.round(this.symmetrySmooth));
 
     ctx.save();

@@ -94,6 +94,11 @@ export function PlatformHub({
   const [catalogError, setCatalogError] = useState<string | null>(null);
   const [hasSearched, setHasSearched] = useState(false);
 
+  const [spotifySearchQuery, setSpotifySearchQuery] = useState('');
+  const [spotifySearchResults, setSpotifySearchResults] = useState<Track[]>([]);
+  const [searchingSpotifyDir, setSearchingSpotifyDir] = useState(false);
+  const [spotifyDirError, setSpotifyDirError] = useState<string | null>(null);
+
   const [showDevSetup, setShowDevSetup] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
@@ -200,6 +205,35 @@ export function PlatformHub({
       setCatalogError('Unable to search Apple Music right now.');
     } finally {
       setSearchingCatalog(false);
+    }
+  };
+
+  const handleSpotifyDirectorySearch = async (e?: FormEvent, overrideQuery?: string) => {
+    e?.preventDefault();
+    const q = (overrideQuery ?? spotifySearchQuery).trim();
+    if (!q) return;
+    setSearchingSpotifyDir(true);
+    setSpotifyDirError(null);
+
+    try {
+      const headers: Record<string, string> = {};
+      if (sessionToken) headers.Authorization = `Bearer ${sessionToken}`;
+      const resp = await fetch(`/api/spotify/search?q=${encodeURIComponent(q)}`, { headers });
+      const data = (await resp.json()) as { tracks?: Track[]; error?: string };
+      if (!resp.ok) {
+        setSpotifyDirError(data.error || 'Could not search Spotify right now.');
+        setSpotifySearchResults([]);
+      } else {
+        const found = data.tracks ?? [];
+        setSpotifySearchResults(found);
+        if (found.length === 0) {
+          setSpotifyDirError(`No Spotify songs found for "${q}".`);
+        }
+      }
+    } catch {
+      setSpotifyDirError('Unable to reach Spotify search right now.');
+    } finally {
+      setSearchingSpotifyDir(false);
     }
   };
 
@@ -612,6 +646,99 @@ export function PlatformHub({
             </div>
           </div>
         )}
+
+        {/* Direct Spotify Directory Search */}
+        <div className="pt-4 border-t border-white/10 space-y-3">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div>
+              <p className="text-xs font-semibold text-white">Search Spotify Directory</p>
+              <p className="text-[11px] text-slate-400">
+                Find any song on Spotify and add or play it straight in the visualizer — no files needed.
+              </p>
+            </div>
+            <form onSubmit={handleSpotifyDirectorySearch} className="flex items-center gap-2 w-full sm:w-auto">
+              <div className="relative flex-1 sm:w-64">
+                <Search className="w-3.5 h-3.5 text-emerald-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="text"
+                  value={spotifySearchQuery}
+                  onChange={(e) => setSpotifySearchQuery(e.target.value)}
+                  placeholder="Search song or artist on Spotify..."
+                  className="w-full pl-8 pr-3 py-1.5 text-xs bg-black/50 border border-white/15 rounded-sm text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-emerald-400/60"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={searchingSpotifyDir || !spotifySearchQuery.trim()}
+                className={`min-h-[32px] px-3 py-1.5 text-xs font-semibold rounded-sm cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-50 ${skin.accentBgClass}`}
+              >
+                {searchingSpotifyDir ? 'Searching...' : 'Search'}
+              </button>
+            </form>
+          </div>
+
+          {spotifyDirError && (
+            <p className="text-xs text-amber-300 bg-amber-950/30 border border-amber-500/25 px-3 py-1.5 rounded-sm">
+              {spotifyDirError}
+            </p>
+          )}
+
+          {spotifySearchResults.length > 0 && (
+            <div className="divide-y divide-white/8 border border-white/10 rounded-sm bg-black/40 max-h-64 overflow-y-auto retro-scroll">
+              {spotifySearchResults.map((track) => (
+                <div
+                  key={track.id}
+                  className="flex items-center justify-between gap-3 px-3 py-2 hover:bg-white/[0.03]"
+                >
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    {track.artworkUrl ? (
+                      <img
+                        src={track.artworkUrl}
+                        alt=""
+                        referrerPolicy="no-referrer"
+                        className="w-9 h-9 rounded-xs object-cover shrink-0 bg-slate-900"
+                      />
+                    ) : (
+                      <div className="w-9 h-9 rounded-xs bg-slate-800 flex items-center justify-center shrink-0">
+                        <Disc3 className="w-4 h-4 text-slate-500" />
+                      </div>
+                    )}
+                    <div className="min-w-0">
+                      <p className="text-xs font-medium text-slate-100 truncate">{track.title}</p>
+                      <p className="text-[11px] text-slate-400 truncate">
+                        {track.artist}
+                        {track.album ? ` · ${track.album}` : ''}
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onAddTrackToQueue(track);
+                        onPlayTrack(track);
+                      }}
+                      className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold rounded-sm cursor-pointer whitespace-nowrap ${skin.accentBgClass}`}
+                    >
+                      <Play className="w-3 h-3" />
+                      <span>Play</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onAddTrackToQueue(track);
+                        onNotify(`Added "${track.title}" from Spotify to playlist.`);
+                      }}
+                      className={`px-2.5 py-1.5 text-xs font-medium rounded-sm cursor-pointer whitespace-nowrap ${skin.buttonBg} ${skin.buttonText} bevel-btn`}
+                    >
+                      Add
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
 
         {/* Connected Spotify User Playlists Importer */}
         {platformStatus?.spotify.connected && (

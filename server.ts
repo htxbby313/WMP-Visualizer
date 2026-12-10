@@ -1,5 +1,4 @@
 import crypto from 'node:crypto';
-import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -14,6 +13,16 @@ const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
 const app = express();
+
+// If Discord's Activity proxy ever forwards a leading /.proxy prefix, normalize it cleanly
+app.use((req, _res, next) => {
+  if (req.url === '/.proxy') {
+    req.url = '/';
+  } else if (req.url.startsWith('/.proxy/')) {
+    req.url = req.url.slice('/.proxy'.length);
+  }
+  next();
+});
 
 // --- Discord Ed25519 Signature Verification & Room State Validation Constants ---
 
@@ -1314,6 +1323,15 @@ function createOrGetSession(existingToken?: string): UserSession {
   return session;
 }
 
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 function renderPopupResultHtml(payload: {
   ok: boolean;
   provider: ProviderName;
@@ -1327,9 +1345,12 @@ function renderPopupResultHtml(payload: {
     error: payload.error ?? null,
   }).replace(/</g, '\\u003c');
 
-  const statusText = payload.ok
+  const rawStatusText = payload.ok
     ? `Connected to ${payload.provider === 'spotify' ? 'Spotify' : 'SoundCloud'}. You can close this window.`
-    : 'Authorization could not be completed. You can close this window and try again.';
+    : payload.error
+      ? `Authorization failed: ${payload.error}`
+      : 'Authorization could not be completed. You can close this window and try again.';
+  const statusText = escapeHtml(rawStatusText);
 
   return `<!doctype html>
 <html lang="en">
@@ -1338,7 +1359,7 @@ function renderPopupResultHtml(payload: {
     <title>WMP Visualizer Authorization</title>
     <style>
       body { font-family: system-ui, sans-serif; background: #0b0d10; color: #e4e4e7; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; padding: 24px; text-align: center; }
-      .box { max-width: 380px; border: 1px solid #27272a; background: #14171c; padding: 24px; border-radius: 8px; }
+      .box { max-width: 400px; border: 1px solid #27272a; background: #14171c; padding: 24px; border-radius: 8px; }
       h1 { font-size: 16px; margin: 0 0 8px; }
       p { font-size: 13px; color: #a1a1aa; margin: 0; line-height: 1.5; }
     </style>
@@ -1351,9 +1372,23 @@ function renderPopupResultHtml(payload: {
     <script>
       (function () {
         var msg = ${safePayload};
-        if (window.opener) {
-          window.opener.postMessage(msg, '*');
-          setTimeout(function () { window.close(); }, 350);
+        var sent = false;
+        try {
+          if (typeof BroadcastChannel !== 'undefined') {
+            var bc = new BroadcastChannel('wmp_oauth_channel');
+            bc.postMessage(msg);
+            bc.close();
+            sent = true;
+          }
+        } catch (e) {}
+        try {
+          if (window.opener) {
+            window.opener.postMessage(msg, window.location.origin);
+            sent = true;
+          }
+        } catch (e) {}
+        if (msg.type === 'OAUTH_AUTH_SUCCESS' && sent) {
+          setTimeout(function () { window.close(); }, 450);
         }
       })();
     </script>
@@ -1571,7 +1606,17 @@ async function handleSpotifyCallback(req: Request, res: Response): Promise<void>
     });
 
     if (!tokenResp.ok) {
-      res.status(502).send(renderPopupResultHtml({ ok: false, provider: 'spotify', error: 'Token exchange failed' }));
+      let reason = 'Token exchange failed';
+      try {
+        const errBody = (await tokenResp.json()) as { error_description?: string; error?: string };
+        const rawReason = errBody.error_description || errBody.error;
+        if (typeof rawReason === 'string' && rawReason.trim()) {
+          reason = rawReason.trim().slice(0, 140);
+        }
+      } catch {
+        // Keep default reason
+      }
+      res.status(502).send(renderPopupResultHtml({ ok: false, provider: 'spotify', error: reason }));
       return;
     }
 
@@ -1585,6 +1630,17 @@ async function handleSpotifyCallback(req: Request, res: Response): Promise<void>
     const meResp = await fetch('https://api.spotify.com/v1/me', {
       headers: { Authorization: `Bearer ${tokenData.access_token}` },
     });
+    if (meResp.status === 403) {
+      res.status(403).send(
+        renderPopupResultHtml({
+          ok: false,
+          provider: 'spotify',
+          error:
+            'Add your Spotify account email under Spotify Developer Dashboard -> Settings -> User Management (Development Mode), then retry.',
+        }),
+      );
+      return;
+    }
     if (meResp.ok) {
       const me = (await meResp.json()) as {
         id: string;
@@ -1911,6 +1967,112 @@ app.get('/api/spotify/sdk-token', async (req: Request, res: Response) => {
     return;
   }
   res.json({ accessToken: token });
+});
+
+let cachedSpotifyAppToken: { token: string; expiresAt: number } | null = null;
+
+async function getSpotifyAppAccessToken(): Promise<string | null> {
+  if (cachedSpotifyAppToken && Date.now() < cachedSpotifyAppToken.expiresAt - 60_000) {
+    return cachedSpotifyAppToken.token;
+  }
+  const clientId = process.env.SPOTIFY_CLIENT_ID?.trim();
+  const clientSecret = process.env.SPOTIFY_CLIENT_SECRET?.trim();
+  if (!clientId || !clientSecret) return null;
+
+  try {
+    const basicAuth = Buffer.from(`${clientId}:${clientSecret}`).toString('base64');
+    const resp = await fetch('https://accounts.spotify.com/api/token', {
+      method: 'POST',
+      headers: {
+        Authorization: `Basic ${basicAuth}`,
+        'Content-Type': 'application/x-www-form-urlencoded',
+      },
+      body: new URLSearchParams({ grant_type: 'client_credentials' }),
+    });
+    if (!resp.ok) return null;
+    const data = (await resp.json()) as { access_token?: string; expires_in?: number };
+    if (!data.access_token) return null;
+    cachedSpotifyAppToken = {
+      token: data.access_token,
+      expiresAt: Date.now() + (data.expires_in ?? 3600) * 1000,
+    };
+    return data.access_token;
+  } catch {
+    return null;
+  }
+}
+
+app.get('/api/spotify/search', async (req: Request, res: Response) => {
+  const q = typeof req.query.q === 'string' ? req.query.q.trim().slice(0, 120) : '';
+  if (!q) {
+    res.status(400).json({ error: 'Enter a song or artist to search Spotify.' });
+    return;
+  }
+
+  const session = getSessionFromRequest(req);
+  let token = session ? await getValidSpotifyToken(session) : null;
+  if (!token) {
+    token = await getSpotifyAppAccessToken();
+  }
+  if (!token) {
+    res.status(401).json({ error: 'Connect your Spotify account to search the Spotify directory.' });
+    return;
+  }
+
+  try {
+    const searchUrl = new URL('https://api.spotify.com/v1/search');
+    searchUrl.searchParams.set('q', q);
+    searchUrl.searchParams.set('type', 'track');
+    searchUrl.searchParams.set('limit', '10');
+
+    const resp = await fetch(searchUrl.toString(), {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!resp.ok) {
+      res.status(resp.status).json({ error: 'Could not search the Spotify directory right now.' });
+      return;
+    }
+
+    const data = (await resp.json()) as {
+      tracks?: {
+        items?: Array<{
+          id: string;
+          name: string;
+          uri: string;
+          duration_ms?: number;
+          preview_url?: string | null;
+          external_urls?: { spotify?: string };
+          artists?: Array<{ name?: string }>;
+          album?: {
+            name?: string;
+            images?: Array<{ url?: string }>;
+          };
+        }>;
+      };
+    };
+
+    const tracks = (data.tracks?.items ?? []).map((item) => {
+      const previewUrl = typeof item.preview_url === 'string' && item.preview_url.startsWith('https://p.scdn.co/')
+        ? item.preview_url
+        : null;
+      return {
+        id: `spotify-${item.id}`,
+        title: item.name || 'Untitled Track',
+        artist: (item.artists ?? []).map((a) => a.name).filter(Boolean).join(', ') || 'Spotify',
+        album: item.album?.name || '',
+        durationSec: Math.max(1, Math.round((item.duration_ms ?? 180_000) / 1000)),
+        artworkUrl: item.album?.images?.[1]?.url || item.album?.images?.[0]?.url || '',
+        audioUrl: previewUrl ? `/api/audio-proxy?url=${encodeURIComponent(previewUrl)}` : undefined,
+        externalUrl: item.external_urls?.spotify || '',
+        spotifyUri: item.uri,
+        platform: 'spotify' as const,
+      };
+    });
+
+    res.json({ tracks });
+  } catch {
+    res.status(502).json({ error: 'Failed to reach Spotify search API.' });
+  }
 });
 
 app.get('/api/spotify/playlists', async (req: Request, res: Response) => {
@@ -2952,8 +3114,7 @@ async function startServer(): Promise<void> {
   attachRoomWebSocketServer(httpServer);
 
   const distPath = path.resolve(__dirname, 'dist');
-  const hasBuiltDist = fs.existsSync(path.join(distPath, 'index.html'));
-  const isProd = process.env.NODE_ENV === 'production' || (Boolean(process.env.K_SERVICE) && hasBuiltDist);
+  const isProd = process.env.NODE_ENV === 'production';
 
   if (!isProd) {
     const { createServer: createViteServer } = await import('vite');
@@ -2968,8 +3129,35 @@ async function startServer(): Promise<void> {
     });
     app.use(vite.middlewares);
   } else {
-    app.use(express.static(distPath));
-    app.get('*', (_req, res) => {
+    app.use(
+      '/assets',
+      express.static(path.join(distPath, 'assets'), {
+        immutable: true,
+        maxAge: '1y',
+      }),
+      (_req, res) => {
+        res.status(404).end();
+      },
+    );
+
+    app.use(
+      express.static(distPath, {
+        setHeaders: (res, filePath) => {
+          const base = path.basename(filePath);
+          if (base === 'index.html' || base === 'sw.js' || base === 'registerSW.js' || base === 'manifest.webmanifest') {
+            res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+          }
+        },
+      }),
+    );
+
+    app.get('*', (req, res) => {
+      // Never serve index.html for missing JS/CSS/image/font assets (prevents MIME-type white screen)
+      if (/\.(?:js|mjs|css|map|png|jpe?g|gif|svg|ico|webp|woff2?|ttf|json|webmanifest)$/i.test(req.path)) {
+        res.status(404).end();
+        return;
+      }
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
       res.sendFile(path.join(distPath, 'index.html'));
     });
   }

@@ -54,8 +54,34 @@ export function getDiscordClientIdFromHost(): string | null {
   return null;
 }
 
+// Kick off the Discord Activity HANDSHAKE immediately at module load time (0ms network delay)
+// so Discord dismisses its "Starting Activity..." overlay right away.
+let eagerSdk: DiscordSDK | null = null;
+let eagerReadyPromise: Promise<void> | null = null;
+
+function ensureEagerDiscordSdk(fallbackClientId?: string): DiscordSDK | null {
+  if (eagerSdk) return eagerSdk;
+  if (!isRunningInsideDiscord()) return null;
+
+  const clientId = getDiscordClientIdFromHost() || fallbackClientId?.trim() || '';
+  if (!clientId) return null;
+
+  try {
+    eagerSdk = new DiscordSDK(clientId, { disableConsoleLogOverride: true });
+    eagerReadyPromise = eagerSdk.ready().catch(() => {});
+    return eagerSdk;
+  } catch {
+    return null;
+  }
+}
+
+// Fire immediately when loaded inside Discord's iframe
+if (typeof window !== 'undefined' && isRunningInsideDiscord()) {
+  ensureEagerDiscordSdk();
+}
+
 /**
- * Bootstraps the Discord Embedded App SDK when launched inside Discord.
+ * Connects to the already-bootstrapped Discord Embedded App SDK when launched inside Discord.
  * Safe no-op in regular desktop/mobile browsers.
  */
 export async function connectDiscordActivity(
@@ -79,9 +105,9 @@ export async function connectDiscordActivity(
   }
 
   const fallbackRoomId = getInitialRoomIdFromUrl() || 'discord-lobby';
-  const resolvedClientId = config?.clientId?.trim() || getDiscordClientIdFromHost() || '';
+  const sdk = ensureEagerDiscordSdk(config?.clientId);
 
-  if (!resolvedClientId) {
+  if (!sdk) {
     return {
       session: {
         inDiscord: true,
@@ -96,21 +122,26 @@ export async function connectDiscordActivity(
     };
   }
 
-  let sdk: DiscordSDK | null = null;
   const handleLayout = (event: { layout_mode?: number }) => {
     // Discord LayoutMode: 0 = FOCUSED, 1 = PIP (Picture-in-Picture)
     onLayoutChange(event.layout_mode === 1);
   };
 
   try {
-    sdk = new DiscordSDK(resolvedClientId);
-    await sdk.ready();
+    // Never hang indefinitely on ready() (guards against Discord iframe reload ghost-handshake)
+    await Promise.race([
+      eagerReadyPromise ?? sdk.ready(),
+      new Promise<void>((resolve) => window.setTimeout(resolve, 3500)),
+    ]);
 
     try {
       await sdk.subscribe('ACTIVITY_LAYOUT_MODE_UPDATE', handleLayout);
     } catch {
       // Optional event subscription
     }
+
+    // Best-effort Rich Presence update (type 2 = Listening) matching the user's Discord Presence settings
+    void updateDiscordRichPresence('90s-2000s retro visualizer', 'Nostalgia');
 
     const roomId = sdk.channelId
       ? `ch-${sdk.channelId}`
@@ -129,9 +160,7 @@ export async function connectDiscordActivity(
         error: null,
       },
       cleanup: () => {
-        if (sdk) {
-          void sdk.unsubscribe('ACTIVITY_LAYOUT_MODE_UPDATE', handleLayout).catch(() => {});
-        }
+        void sdk.unsubscribe('ACTIVITY_LAYOUT_MODE_UPDATE', handleLayout).catch(() => {});
       },
     };
   } catch {
@@ -147,5 +176,23 @@ export async function connectDiscordActivity(
       },
       cleanup: () => {},
     };
+  }
+}
+
+export async function updateDiscordRichPresence(
+  details = '90s-2000s retro visualizer',
+  state = 'Nostalgia',
+): Promise<void> {
+  if (!eagerSdk) return;
+  try {
+    await eagerSdk.commands.setActivity({
+      activity: {
+        type: 2, // ActivityTypes.Listening
+        details: details.slice(0, 120),
+        state: state.slice(0, 120),
+      },
+    });
+  } catch {
+    // Rich Presence requires rpc.activities.write; ignore gracefully if unavailable
   }
 }

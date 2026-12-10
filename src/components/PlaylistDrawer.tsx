@@ -1,4 +1,5 @@
-import { FolderOpen, Play, Trash2 } from 'lucide-react';
+import { useState, type FormEvent } from 'react';
+import { Disc3, FolderOpen, Play, Plus, Search, Trash2, X } from 'lucide-react';
 import { formatTimecode, getPlatformLabel, type PlayerSkinConfig } from '../lib/skins';
 import type { Track } from '../types/player';
 
@@ -7,7 +8,12 @@ interface PlaylistDrawerProps {
   tracks: Track[];
   currentTrackId: string;
   isPlaying: boolean;
+  sessionToken?: string | null;
+  spotifyConnected?: boolean;
   onSelectTrack: (track: Track) => void;
+  onAddTrackToQueue?: (track: Track) => void;
+  onConnectSpotify?: () => void;
+  onNotify?: (msg: string) => void;
   onRemoveTrack: (id: string) => void;
   onUploadFiles: (files: FileList) => void;
 }
@@ -17,10 +23,55 @@ export function PlaylistDrawer({
   tracks,
   currentTrackId,
   isPlaying,
+  sessionToken,
+  spotifyConnected = false,
   onSelectTrack,
+  onAddTrackToQueue,
+  onConnectSpotify,
+  onNotify,
   onRemoveTrack,
   onUploadFiles,
 }: PlaylistDrawerProps) {
+  const [spotifyQuery, setSpotifyQuery] = useState('');
+  const [spotifyResults, setSpotifyResults] = useState<Track[]>([]);
+  const [searchingSpotify, setSearchingSpotify] = useState(false);
+  const [spotifySearchError, setSpotifySearchError] = useState<string | null>(null);
+  const [needsSpotifyAuth, setNeedsSpotifyAuth] = useState(false);
+
+  const handleSpotifySearch = async (e: FormEvent) => {
+    e.preventDefault();
+    const q = spotifyQuery.trim();
+    if (!q) return;
+
+    setSearchingSpotify(true);
+    setSpotifySearchError(null);
+    setNeedsSpotifyAuth(false);
+
+    try {
+      const headers: Record<string, string> = {};
+      if (sessionToken) headers.Authorization = `Bearer ${sessionToken}`;
+      const resp = await fetch(`/api/spotify/search?q=${encodeURIComponent(q)}`, { headers });
+      const data = (await resp.json()) as { tracks?: Track[]; error?: string };
+      if (!resp.ok) {
+        if (resp.status === 401) {
+          setNeedsSpotifyAuth(true);
+        }
+        setSpotifySearchError(data.error || 'Could not search Spotify right now.');
+        setSpotifyResults([]);
+      } else {
+        const found = data.tracks ?? [];
+        setSpotifyResults(found);
+        if (found.length === 0) {
+          setSpotifySearchError(`No Spotify songs found for "${q}".`);
+        }
+      }
+    } catch {
+      setSpotifySearchError('Unable to reach Spotify search right now.');
+    } finally {
+      setSearchingSpotify(false);
+    }
+  };
+
   return (
     <aside
       className={`border ${skin.chassisBorder} ${skin.chassisBg} bevel-raised rounded-md flex flex-col overflow-hidden`}
@@ -54,6 +105,114 @@ export function PlaylistDrawer({
             }}
           />
         </label>
+      </div>
+
+      {/* Direct Spotify Directory Search (add/play songs without uploading files) */}
+      <div className="px-3 py-2.5 border-b border-white/10 bg-black/35 space-y-2">
+        <form onSubmit={handleSpotifySearch} className="flex items-center gap-1.5">
+          <div className="relative flex-1 min-w-0">
+            <Search className="w-3.5 h-3.5 text-emerald-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="text"
+              value={spotifyQuery}
+              onChange={(e) => setSpotifyQuery(e.target.value)}
+              placeholder="Search Spotify directory to add songs..."
+              className="w-full pl-8 pr-2.5 py-1.5 text-xs bg-black/60 border border-white/15 rounded-sm text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-emerald-400/60"
+            />
+          </div>
+          <button
+            type="submit"
+            disabled={searchingSpotify || !spotifyQuery.trim()}
+            className={`px-2.5 py-1.5 text-xs font-semibold rounded-sm cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-50 ${skin.accentBgClass}`}
+          >
+            {searchingSpotify ? '...' : 'Spotify'}
+          </button>
+          {spotifyResults.length > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                setSpotifyResults([]);
+                setSpotifySearchError(null);
+              }}
+              aria-label="Close Spotify search results"
+              className="p-1.5 text-zinc-400 hover:text-white cursor-pointer shrink-0"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          )}
+        </form>
+
+        {spotifySearchError && (
+          <div className="flex items-center justify-between gap-2 text-[11px] text-amber-300 bg-amber-950/30 border border-amber-500/25 rounded-sm px-2.5 py-1.5">
+            <span className="truncate">{spotifySearchError}</span>
+            {needsSpotifyAuth && !spotifyConnected && onConnectSpotify && (
+              <button
+                type="button"
+                onClick={onConnectSpotify}
+                className="px-2 py-0.5 text-[11px] font-semibold rounded-xs bg-emerald-500 text-slate-950 hover:bg-emerald-400 cursor-pointer shrink-0"
+              >
+                Connect
+              </button>
+            )}
+          </div>
+        )}
+
+        {spotifyResults.length > 0 && (
+          <div className="max-h-52 overflow-y-auto retro-scroll divide-y divide-white/8 border border-white/10 rounded-sm bg-black/60">
+            {spotifyResults.map((track) => (
+              <div
+                key={track.id}
+                className="flex items-center justify-between gap-2 px-2.5 py-1.5 hover:bg-white/[0.04]"
+              >
+                <div className="flex items-center gap-2 min-w-0">
+                  {track.artworkUrl ? (
+                    <img
+                      src={track.artworkUrl}
+                      alt=""
+                      referrerPolicy="no-referrer"
+                      className="w-8 h-8 rounded-xs object-cover shrink-0 bg-slate-900"
+                    />
+                  ) : (
+                    <div className="w-8 h-8 rounded-xs bg-slate-800 flex items-center justify-center shrink-0">
+                      <Disc3 className="w-4 h-4 text-slate-500" />
+                    </div>
+                  )}
+                  <div className="min-w-0">
+                    <p className="text-xs font-medium text-zinc-100 truncate">{track.title}</p>
+                    <p className="text-[11px] text-zinc-400 truncate">{track.artist}</p>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-1 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onAddTrackToQueue?.(track);
+                      onSelectTrack(track);
+                    }}
+                    title="Play now"
+                    className={`inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold rounded-xs cursor-pointer ${skin.accentBgClass}`}
+                  >
+                    <Play className="w-3 h-3 fill-current" />
+                    <span>Play</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onAddTrackToQueue?.(track);
+                      onNotify?.(`Added "${track.title}" from Spotify.`);
+                    }}
+                    title="Add to playlist"
+                    aria-label={`Add ${track.title} to playlist`}
+                    className={`p-1.5 rounded-xs cursor-pointer ${skin.buttonBg} ${skin.buttonText} bevel-btn`}
+                  >
+                    <Plus className="w-3 h-3" />
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
       </div>
 
       <div className={`${skin.lcdBg} bevel-recessed flex-1 max-h-[420px] overflow-y-auto retro-scroll divide-y divide-white/5`}>

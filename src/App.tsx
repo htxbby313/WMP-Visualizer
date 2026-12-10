@@ -188,13 +188,30 @@ export default function App() {
     let cleanupSdk = () => {};
     let cancelled = false;
 
+    const unlockOnGesture = () => {
+      void audioEngine.unlockAudio().then((unlocked) => {
+        if (unlocked) {
+          window.removeEventListener('pointerdown', unlockOnGesture);
+          window.removeEventListener('keydown', unlockOnGesture);
+        }
+      });
+    };
+
     const initDiscord = async () => {
+      let cfg: DiscordConfigInfo | null = null;
       try {
         const resp = await fetch('/api/discord/config');
-        if (!resp.ok || cancelled) return;
-        const cfg = (await resp.json()) as DiscordConfigInfo;
-        setDiscordConfig(cfg);
+        if (resp.ok && !cancelled) {
+          cfg = (await resp.json()) as DiscordConfigInfo;
+          setDiscordConfig(cfg);
+        }
+      } catch {
+        // Continue with hostname fallback inside Discord
+      }
 
+      if (cancelled) return;
+
+      try {
         const { session, cleanup } = await connectDiscordActivity(cfg, (isPip) => {
           setDiscordSession((prev) => ({ ...prev, isPip }));
         });
@@ -208,11 +225,15 @@ export default function App() {
           setActiveRoomId(session.roomId);
         }
         if (session.inDiscord) {
-          // Auto-start demo audio smoothly when launched inside Discord
+          // Auto-start demo visuals & audio smoothly when launched inside Discord VC
           const first = BUILTIN_SYNTH_TRACKS[0];
           if (first.synthPresetId) {
             audioEngine.playSynth(first.synthPresetId, first.durationSec);
             setIsPlaying(true);
+            if (audioEngine.isContextSuspended()) {
+              window.addEventListener('pointerdown', unlockOnGesture, { passive: true });
+              window.addEventListener('keydown', unlockOnGesture, { passive: true });
+            }
           }
         }
       } catch {
@@ -223,6 +244,8 @@ export default function App() {
     void initDiscord();
     return () => {
       cancelled = true;
+      window.removeEventListener('pointerdown', unlockOnGesture);
+      window.removeEventListener('keydown', unlockOnGesture);
       cleanupSdk();
     };
   }, []);

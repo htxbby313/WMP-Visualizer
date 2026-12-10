@@ -179,6 +179,22 @@ export class PulseAudioEngine {
     this.onLiveCaptureEnded = opts.onLiveCaptureEnded ?? null;
   }
 
+  public isContextSuspended(): boolean {
+    return Boolean(this.ctx && this.ctx.state !== 'running');
+  }
+
+  public async unlockAudio(): Promise<boolean> {
+    const ctx = this.ensureContext();
+    if (ctx.state !== 'running') {
+      try {
+        await ctx.resume();
+      } catch {
+        return false;
+      }
+    }
+    return ctx.state === 'running';
+  }
+
   public setVolume(value: number): void {
     this.volume = Math.max(0, Math.min(1, value));
     if (this.masterGain && this.ctx) {
@@ -599,6 +615,48 @@ export class PulseAudioEngine {
     }
 
     if (this.analyser && this.isPlaying) {
+      // If browser/Discord iframe autoplay policy holds AudioContext suspended until first click,
+      // emit a smooth BPM-synced pulse so the visualizer stays immediately vibrant and alive.
+      if (this.ctx && this.ctx.state !== 'running') {
+        const cfg = SYNTH_CONFIGS[this.synthPreset] ?? SYNTH_CONFIGS['y2k-trance'];
+        const nowSec = performance.now() / 1000;
+        const beatHz = cfg.bpm / 60;
+        const beatPhase = (nowSec * beatHz) % 1;
+        const pulse = Math.pow(1 - beatPhase, 3) * 0.82;
+
+        for (let i = 0; i < this.freqData.length; i++) {
+          const norm = i / this.freqData.length;
+          const lowBoost = Math.exp(-norm * 9) * (130 + pulse * 115);
+          const midWave =
+            Math.exp(-Math.pow((norm - 0.17) * 7.5, 2)) *
+            (85 + Math.sin(nowSec * 4.5 + i * 0.14) * 42);
+          const highShimmer =
+            Math.exp(-Math.pow((norm - 0.44) * 5, 2)) *
+            (48 + Math.cos(nowSec * 8.2 + i * 0.22) * 30);
+          this.freqData[i] = Math.max(0, Math.min(255, Math.round(lowBoost + midWave + highShimmer)));
+        }
+
+        for (let i = 0; i < this.timeData.length; i++) {
+          const t = i / this.timeData.length;
+          const wave =
+            Math.sin(t * Math.PI * 6 + nowSec * 11) * 52 * (0.42 + pulse) +
+            Math.sin(t * Math.PI * 16 - nowSec * 7.5) * 24;
+          this.timeData[i] = Math.max(0, Math.min(255, Math.round(128 + wave)));
+        }
+
+        return {
+          freqData: this.freqData,
+          timeData: this.timeData,
+          bass: Math.min(1, 0.34 + pulse * 0.72),
+          mid: 0.48 + Math.sin(nowSec * 3.1) * 0.14,
+          treble: 0.34 + Math.cos(nowSec * 5.2) * 0.12,
+          rms: Math.min(1, 0.32 + pulse * 0.48),
+          beat: pulse,
+          sampleRate,
+          isSignalActive: true,
+        };
+      }
+
       this.analyser.getByteFrequencyData(this.freqData);
       this.analyser.getByteTimeDomainData(this.timeData);
 

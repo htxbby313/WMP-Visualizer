@@ -1022,6 +1022,31 @@ function verifyDiscordSignature(rawBody: Buffer, signatureHex: string, timestamp
   }
 }
 
+let lastDiscordInteractionAt: number | null = null;
+let lastDiscordCommandName: string | null = null;
+
+async function sendDiscordDeferredFollowup(
+  applicationId: string,
+  interactionToken: string,
+  content: string,
+): Promise<void> {
+  if (!/^\d{15,22}$/.test(applicationId) || !/^[A-Za-z0-9._-]{10,300}$/.test(interactionToken)) {
+    return;
+  }
+  try {
+    await fetch(
+      `https://discord.com/api/v10/webhooks/${encodeURIComponent(applicationId)}/${encodeURIComponent(interactionToken)}/messages/@original`,
+      {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ content: content.slice(0, 1900) }),
+      },
+    );
+  } catch {
+    // Ignore transient webhook errors
+  }
+}
+
 // Safe diagnostic endpoint to confirm public reachability & key format without exposing any secret
 app.get(['/api/discord/interactions', '/api/discord/interactions/'], (_req: Request, res: Response) => {
   const publicKey = (process.env.DISCORD_PUBLIC_KEY || '').trim().replace(/^["']|["']$/g, '');
@@ -1031,6 +1056,8 @@ app.get(['/api/discord/interactions', '/api/discord/interactions/'], (_req: Requ
     interactionsConfigured: Boolean(publicKey),
     publicKeyFormatValid: valid,
     publicKeyPreview: valid ? `${publicKey.slice(0, 6)}...${publicKey.slice(-4)}` : null,
+    lastInteractionAt: lastDiscordInteractionAt,
+    lastCommandName: lastDiscordCommandName,
   });
 });
 
@@ -1056,11 +1083,14 @@ app.post(
 
     let interaction: {
       type?: number;
+      application_id?: string;
+      token?: string;
       channel_id?: string;
       member?: { nick?: string; user?: { global_name?: string; username?: string } };
       user?: { global_name?: string; username?: string };
       data?: {
         name?: string;
+        type?: number;
         options?: Array<{ name?: string; value?: string }>;
       };
     };
@@ -1071,15 +1101,20 @@ app.post(
       return;
     }
 
+    lastDiscordInteractionAt = Date.now();
+
     // Type 1: Discord PING verification handshake
     if (interaction.type === 1) {
+      lastDiscordCommandName = 'PING';
       res.json({ type: 1 });
       return;
     }
 
-    // Type 2: Slash Commands (/visualizer, /vp, /vnext, /vpause, /vqueue)
+    // Type 2: Slash Commands (/visualizer, /vp, /vnext, /vpause, /vqueue) & Primary Entry Point (type 4)
     if (interaction.type === 2) {
       const cmdName = (interaction.data?.name || 'visualizer').toLowerCase();
+      const isEntryPoint = interaction.data?.type === 4;
+      lastDiscordCommandName = cmdName;
       const channelId = interaction.channel_id;
       const options = interaction.data?.options ?? [];
       const requester =
@@ -1092,7 +1127,7 @@ app.post(
       const roomKey = channelId && ROOM_ID_RE.test(`ch-${channelId}`) ? `ch-${channelId}` : 'discord-global';
       const room = getOrCreateRoom(roomKey);
 
-      if (cmdName === 'visualizer') {
+      if (isEntryPoint || cmdName === 'visualizer' || cmdName === 'launch') {
         for (const opt of options) {
           if (opt.name === 'style' && typeof opt.value === 'string' && VALID_VISUALIZER_MODES.has(opt.value)) {
             room.visualizerMode = opt.value;
@@ -1114,6 +1149,18 @@ app.post(
 
       if (cmdName === 'vp') {
         const query = options.find((o) => o.name === 'song')?.value || '';
+        const appId = typeof interaction.application_id === 'string' ? interaction.application_id.trim() : '';
+        const token = typeof interaction.token === 'string' ? interaction.token.trim() : '';
+
+        if (appId && token) {
+          // Immediately acknowledge within Discord's 3-second window, then post resolved track/playlist
+          res.json({ type: 5 });
+          void executeVoiceCommand(room, `v!p ${query}`, requester)
+            .then((result) => sendDiscordDeferredFollowup(appId, token, result.message))
+            .catch(() => sendDiscordDeferredFollowup(appId, token, 'Could not queue that song right now.'));
+          return;
+        }
+
         const result = await executeVoiceCommand(room, `v!p ${query}`, requester);
         res.json({
           type: 4,
@@ -2641,29 +2688,89 @@ app.post('/api/discord/register-commands', async (_req: Request, res: Response) 
   ];
 
   try {
-    const resp = await fetch(`https://discord.com/api/v10/applications/${encodeURIComponent(clientId)}/commands`, {
+    const commandsUrl = `https://discord.com/api/v10/applications/${encodeURIComponent(clientId)}/commands`;
+    const authHeaders = {
+      Authorization: `Bot ${botToken}`,
+      'Content-Type': 'application/json',
+    };
+
+    // Preserve Discord Activity's Primary Entry Point command (type 4) so bulk PUT never fails with error 50240
+    const preservedEntryPoints: Array<Record<string, unknown>> = [];
+    const existingResp = await fetch(commandsUrl, { method: 'GET', headers: authHeaders });
+    if (existingResp.ok) {
+      const existingList = (await existingResp.json()) as Array<{
+        id?: string;
+        name?: string;
+        description?: string;
+        type?: number;
+        handler?: number;
+        integration_types?: number[];
+        contexts?: number[];
+      }>;
+      for (const cmd of existingList) {
+        if (cmd.type === 4) {
+          preservedEntryPoints.push({
+            id: cmd.id,
+            name: cmd.name || 'launch',
+            description: cmd.description || 'Launch WMP Visualizer',
+            type: 4,
+            handler: cmd.handler ?? 2,
+            integration_types: cmd.integration_types ?? [0, 1],
+            contexts: cmd.contexts ?? [0, 1, 2],
+          });
+        }
+      }
+    }
+
+    const bulkPayload = [...preservedEntryPoints, ...commandsPayload];
+    const resp = await fetch(commandsUrl, {
       method: 'PUT',
-      headers: {
-        Authorization: `Bot ${botToken}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(commandsPayload),
+      headers: authHeaders,
+      body: JSON.stringify(bulkPayload),
     });
 
-    if (!resp.ok) {
-      const text = await resp.text().catch(() => '');
-      res.status(resp.status).json({
-        error: `Discord rejected command registration (${resp.status}). Check your Bot Token & Client ID.`,
-        detail: text.slice(0, 200),
+    if (resp.ok) {
+      const registered = (await resp.json()) as Array<{ id?: string; name?: string }>;
+      res.json({
+        ok: true,
+        commandName: 'visualizer',
+        commands: registered.map((c) => c.name).filter(Boolean),
       });
       return;
     }
 
-    const registered = (await resp.json()) as Array<{ id?: string; name?: string }>;
-    res.json({
-      ok: true,
-      commandName: 'visualizer',
-      commands: registered.map((c) => c.name).filter(Boolean),
+    // Fallback: register each slash command individually via POST (never touches the Primary Entry Point command)
+    const registeredNames: string[] = [];
+    let lastErrorStatus = resp.status;
+    let lastErrorText = await resp.text().catch(() => '');
+
+    for (const cmd of commandsPayload) {
+      const singleResp = await fetch(commandsUrl, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify(cmd),
+      });
+      if (singleResp.ok) {
+        const created = (await singleResp.json()) as { name?: string };
+        if (created.name) registeredNames.push(created.name);
+      } else {
+        lastErrorStatus = singleResp.status;
+        lastErrorText = await singleResp.text().catch(() => '');
+      }
+    }
+
+    if (registeredNames.length > 0) {
+      res.json({
+        ok: true,
+        commandName: 'visualizer',
+        commands: registeredNames,
+      });
+      return;
+    }
+
+    res.status(lastErrorStatus).json({
+      error: `Discord rejected command registration (${lastErrorStatus}). Check your Bot Token & Client ID.`,
+      detail: lastErrorText.slice(0, 240),
     });
   } catch {
     res.status(502).json({ error: 'Could not reach Discord API to register commands.' });

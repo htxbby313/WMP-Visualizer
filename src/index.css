@@ -1,0 +1,287 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Chakra Petch", sans-serif;
+  --font-sans: "Plus Jakarta Sans", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, monospace;
+}
+
+:root {
+  color-scheme: dark;
+}
+
+body {
+  font-family: var(--font-sans);
+  overflow-x: hidden;
+  overscroll-behavior-y: none;
+  -webkit-tap-highlight-color: transparent;
+}
+
+button,
+input[type="range"] {
+  touch-action: manipulation;
+}
+
+.font-display {
+  font-family: var(--font-display);
+}
+
+.font-mono-tabular {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Authentic 90s/2000s tactile bevel hardware styling */
+.bevel-raised {
+  box-shadow:
+    inset 1px 1px 0 rgba(255, 255, 255, 0.2),
+    inset -1px -1px 0 rgba(0, 0, 0, 0.65),
+    0 2px 6px rgba(0, 0, 0, 0.45);
+}
+
+.bevel-recessed {
+  box-shadow:
+    inset 0 2px 5px rgba(0, 0, 0, 0.85),
+    inset 0 -1px 0 rgba(255, 255, 255, 0.12),
+    0 1px 0 rgba(255, 255, 255, 0.06);
+}
+
+.bevel-btn {
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.28),
+    inset 0 -2px 3px rgba(0, 0, 0, 0.5),
+    0 2px 4px rgba(0, 0, 0, 0.55);
+  transition: transform 90ms ease, filter 120ms ease, box-shadow 90ms ease;
+}
+
+.bevel-btn:hover {
+  filter: brightness(1.1);
+}
+
+.bevel-btn:active {
+  box-shadow:
+    inset 0 2px 4px rgba(0, 0, 0, 0.85),
+    inset 0 -1px 0 rgba(255, 255, 255, 0.12);
+  transform: translateY(1px);
+}
+
+/* Sculpted WMP 2000s metallic transport ribbon & 3D hardware buttons */
+.wmp-ribbon-bar {
+  background-image: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.14) 0%,
+    rgba(255, 255, 255, 0.03) 26%,
+    rgba(0, 0, 0, 0.12) 52%,
+    rgba(0, 0, 0, 0.42) 100%
+  );
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.26),
+    inset 0 2px 6px rgba(255, 255, 255, 0.06),
+    inset 0 -2px 5px rgba(0, 0, 0, 0.78);
+}
+
+.wmp-btn {
+  background: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.19) 0%,
+    rgba(255, 255, 255, 0.07) 47%,
+    rgba(0, 0, 0, 0.24) 51%,
+    rgba(0, 0, 0, 0.46) 100%
+  );
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-bottom-color: rgba(0, 0, 0, 0.75);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.38),
+    inset 0 -1px 2px rgba(0, 0, 0, 0.55),
+    0 2px 5px rgba(0, 0, 0, 0.65),
+    0 1px 0 rgba(255, 255, 255, 0.08);
+  transition: transform 90ms ease, filter 120ms ease, box-shadow 90ms ease, border-color 120ms ease;
+}
+
+.wmp-btn:hover {
+  filter: brightness(1.16);
+  border-color: rgba(255, 255, 255, 0.3);
+  border-bottom-color: rgba(0, 0, 0, 0.8);
+}
+
+.wmp-btn:active {
+  transform: translateY(1px);
+  box-shadow:
+    inset 0 2px 5px rgba(0, 0, 0, 0.88),
+    inset 0 -1px 0 rgba(255, 255, 255, 0.14),
+    0 0 1px rgba(0, 0, 0, 0.8);
+}
+
+.wmp-btn-active {
+  background: linear-gradient(
+    180deg,
+    rgba(56, 189, 248, 0.3) 0%,
+    rgba(37, 99, 235, 0.22) 50%,
+    rgba(15, 23, 42, 0.65) 100%
+  );
+  border: 1px solid rgba(125, 211, 252, 0.55);
+  box-shadow:
+    inset 0 2px 4px rgba(0, 0, 0, 0.65),
+    inset 0 -1px 0 rgba(186, 230, 253, 0.28),
+    0 0 12px rgba(56, 189, 248, 0.32);
+}
+
+.wmp-orb-socket {
+  background: linear-gradient(180deg, rgba(0, 0, 0, 0.85) 0%, rgba(255, 255, 255, 0.14) 100%);
+  padding: 3px;
+  border-radius: 9999px;
+  box-shadow:
+    inset 0 2px 4px rgba(0, 0, 0, 0.9),
+    0 1px 0 rgba(255, 255, 255, 0.18);
+}
+
+.wmp-orb-btn {
+  position: relative;
+  overflow: hidden;
+  box-shadow:
+    inset 0 2px 2px rgba(255, 255, 255, 0.55),
+    inset 0 -4px 7px rgba(0, 0, 0, 0.55),
+    0 4px 14px rgba(0, 0, 0, 0.72),
+    0 0 22px rgba(56, 189, 248, 0.42);
+  transition: transform 90ms ease, filter 120ms ease, box-shadow 90ms ease;
+}
+
+.wmp-orb-btn::after {
+  content: '';
+  position: absolute;
+  top: 2px;
+  left: 16%;
+  right: 16%;
+  height: 44%;
+  border-radius: 9999px;
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.58) 0%, rgba(255, 255, 255, 0.04) 100%);
+  pointer-events: none;
+}
+
+.wmp-orb-btn:hover {
+  filter: brightness(1.12);
+}
+
+.wmp-orb-btn:active {
+  transform: scale(0.95) translateY(1px);
+  box-shadow:
+    inset 0 3px 6px rgba(0, 0, 0, 0.75),
+    0 1px 4px rgba(0, 0, 0, 0.8);
+}
+
+.wmp-lcd-bevel {
+  background: linear-gradient(180deg, rgba(2, 6, 14, 0.94) 0%, rgba(8, 15, 28, 0.86) 100%);
+  border: 1px solid rgba(0, 0, 0, 0.85);
+  border-bottom-color: rgba(255, 255, 255, 0.16);
+  border-right-color: rgba(255, 255, 255, 0.1);
+  box-shadow:
+    inset 0 2px 6px rgba(0, 0, 0, 0.92),
+    0 1px 0 rgba(255, 255, 255, 0.12);
+}
+
+/* Subtle optional CRT scanlines for visualizer stage */
+.crt-scanlines {
+  background-image: repeating-linear-gradient(
+    to bottom,
+    rgba(0, 0, 0, 0) 0px,
+    rgba(0, 0, 0, 0) 2px,
+    rgba(0, 0, 0, 0.22) 3px,
+    rgba(0, 0, 0, 0.22) 4px
+  );
+  pointer-events: none;
+}
+
+/* Brushed metallic noise sheen */
+.brushed-metal {
+  background-image: repeating-linear-gradient(
+    90deg,
+    rgba(255, 255, 255, 0.025) 0px,
+    rgba(255, 255, 255, 0.025) 1px,
+    rgba(0, 0, 0, 0.03) 1px,
+    rgba(0, 0, 0, 0.03) 3px
+  );
+}
+
+/* Marquee animation for classic LCD track ticker */
+@keyframes lcd-scroll {
+  0% {
+    transform: translateX(0%);
+  }
+  100% {
+    transform: translateX(-50%);
+  }
+}
+
+.animate-lcd-marquee {
+  display: inline-flex;
+  white-space: nowrap;
+  animation: lcd-scroll 18s linear infinite;
+}
+
+.animate-lcd-marquee:hover {
+  animation-play-state: paused;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-lcd-marquee {
+    animation: none;
+  }
+}
+
+/* Tactile vertical EQ faders */
+input[type="range"].retro-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+  cursor: pointer;
+}
+
+input[type="range"].retro-slider::-webkit-slider-runnable-track {
+  height: 6px;
+  border-radius: 2px;
+  background: #0a0c10;
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.9), 0 1px 0 rgba(255, 255, 255, 0.08);
+}
+
+input[type="range"].retro-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 16px;
+  margin-top: -5px;
+  border-radius: 2px;
+  background: linear-gradient(180deg, #e4e4e7 0%, #9ca3af 50%, #52525b 100%);
+  border: 1px solid #18181b;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.65), 0 1px 3px rgba(0, 0, 0, 0.7);
+}
+
+input[type="range"].retro-slider::-moz-range-track {
+  height: 6px;
+  border-radius: 2px;
+  background: #0a0c10;
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.9);
+}
+
+input[type="range"].retro-slider::-moz-range-thumb {
+  width: 14px;
+  height: 16px;
+  border-radius: 2px;
+  background: linear-gradient(180deg, #e4e4e7 0%, #9ca3af 50%, #52525b 100%);
+  border: 1px solid #18181b;
+}
+
+/* Custom thin scrollbars for playlist & track drawers */
+.retro-scroll::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+.retro-scroll::-webkit-scrollbar-track {
+  background: #090b0e;
+}
+.retro-scroll::-webkit-scrollbar-thumb {
+  background: #2e3440;
+  border: 1px solid #090b0e;
+}
+.retro-scroll::-webkit-scrollbar-thumb:hover {
+  background: #434c5e;
+}

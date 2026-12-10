@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#222730"/>
+      <stop offset="100%" stop-color="#0b0d10"/>
+    </linearGradient>
+    <linearGradient id="screen" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#09130b"/>
+      <stop offset="100%" stop-color="#050906"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="96" fill="url(#bg)"/>
+  <rect x="34" y="34" width="444" height="444" rx="70" fill="none" stroke="#3d4452" stroke-width="8"/>
+  <rect x="76" y="92" width="360" height="328" rx="28" fill="url(#screen)" stroke="#1f2933" stroke-width="6"/>
+  <!-- Classic 90s LED equalizer columns -->
+  <!-- Column 1 -->
+  <rect x="116" y="340" width="44" height="26" rx="4" fill="#22c55e"/>
+  <rect x="116" y="304" width="44" height="26" rx="4" fill="#22c55e"/>
+  <rect x="116" y="268" width="44" height="26" rx="4" fill="#4ade80"/>
+  <rect x="116" y="232" width="44" height="26" rx="4" fill="#84cc16"/>
+  <rect x="116" y="196" width="44" height="26" rx="4" fill="#facc15"/>
+  <!-- Column 2 -->
+  <rect x="174" y="340" width="44" height="26" rx="4" fill="#22c55e"/>
+  <rect x="174" y="304" width="44" height="26" rx="4" fill="#22c55e"/>
+  <rect x="174" y="268" width="44" height="26" rx="4" fill="#4ade80"/>
+  <rect x="174" y="232" width="44" height="26" rx="4" fill="#84cc16"/>
+  <rect x="174" y="196" width="44" height="26" rx="4" fill="#facc15"/>
+  <rect x="174" y="160" width="44" height="26" rx="4" fill="#f59e0b"/>
+  <rect x="174" y="124" width="44" height="22" rx="4" fill="#ef4444"/>
+  <!-- Column 3 -->
+  <rect x="232" y="340" width="44" height="26" rx="4" fill="#22c55e"/>
+  <rect x="232" y="304" width="44" height="26" rx="4" fill="#22c55e"/>
+  <rect x="232" y="268" width="44" height="26" rx="4" fill="#4ade80"/>
+  <rect x="232" y="232" width="44" height="26" rx="4" fill="#84cc16"/>
+  <!-- Column 4 -->
+  <rect x="290" y="340" width="44" height="26" rx="4" fill="#22c55e"/>
+  <rect x="290" y="304" width="44" height="26" rx="4" fill="#22c55e"/>
+  <rect x="290" y="268" width="44" height="26" rx="4" fill="#4ade80"/>
+  <rect x="290" y="232" width="44" height="26" rx="4" fill="#84cc16"/>
+  <rect x="290" y="196" width="44" height="26" rx="4" fill="#facc15"/>
+  <rect x="290" y="160" width="44" height="26" rx="4" fill="#f59e0b"/>
+  <!-- Column 5 -->
+  <rect x="348" y="340" width="44" height="26" rx="4" fill="#22c55e"/>
+  <rect x="348" y="304" width="44" height="26" rx="4" fill="#22c55e"/>
+  <rect x="348" y="268" width="44" height="26" rx="4" fill="#4ade80"/>
+  <!-- Peak caps -->
+  <rect x="232" y="196" width="44" height="10" rx="2" fill="#f8fafc"/>
+  <rect x="348" y="232" width="44" height="10" rx="2" fill="#f8fafc"/>
+</svg>

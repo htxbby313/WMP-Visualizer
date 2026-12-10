@@ -95,6 +95,8 @@ export class PulseAudioEngine {
   private freqData = new Uint8Array(1024);
   private timeData = new Uint8Array(2048);
   private prevBass = 0;
+  private avgBass = 0.2;
+  private prevMid = 0;
   private beatDecay = 0;
 
   private onEndedCallback: (() => void) | null = null;
@@ -131,7 +133,7 @@ export class PulseAudioEngine {
 
     this.analyser = this.ctx.createAnalyser();
     this.analyser.fftSize = 2048;
-    this.analyser.smoothingTimeConstant = 0.8;
+    this.analyser.smoothingTimeConstant = 0.62;
 
     // Chain: preamp -> eq[0..9] -> panner -> masterGain -> analyser -> destination
     let head: AudioNode = this.preampNode;
@@ -339,11 +341,19 @@ export class PulseAudioEngine {
     this.stopSynth();
     this.stopLiveCapture();
     this.spotifySyncParams.active = false;
-    this.ensureContext();
-    const audio = this.ensureAudioElement();
-    if (audio.src !== url) {
-      audio.src = url;
+    const ctx = this.ensureContext();
+    if (ctx.state === 'suspended') {
+      try {
+        await ctx.resume();
+      } catch {
+        // Proceed to audio.play() which may still succeed on user gesture
+      }
     }
+    const audio = this.ensureAudioElement();
+    audio.pause();
+    audio.src = url;
+    audio.currentTime = 0;
+    audio.load();
     this.inputKind = 'file-or-stream';
     await audio.play();
     this.isPlaying = true;
@@ -568,93 +578,102 @@ export class PulseAudioEngine {
     this.synthTimer = window.setInterval(tick, stepMs);
   }
 
+  private synthesizeMusicalFrame(
+    bpm: number,
+    energyBase: number,
+    danceBase: number,
+    sampleRate: number,
+  ): AudioFrame {
+    const nowSec = performance.now() / 1000;
+    const beatPos = nowSec * (bpm / 60);
+    const beatInBar = beatPos % 4;
+    const barIndex = Math.floor(beatPos / 4);
+    const phrasePhase = (beatPos / 16) % 1; // 4-bar musical phrase
+    const sectionCycle = Math.floor(barIndex / 8) % 4; // 0: groove, 1: build, 2: drop, 3: atmospheric bridge
+
+    // Section energy envelope (creates genuine verse -> build -> drop -> breakdown contrast)
+    const sectionMult =
+      sectionCycle === 2
+        ? 1.18
+        : sectionCycle === 1
+          ? 0.85 + phrasePhase * 0.35
+          : sectionCycle === 3
+            ? 0.62 + Math.sin(phrasePhase * Math.PI) * 0.25
+            : 0.94;
+
+    const kickPhase = beatPos % 1;
+    const kick = Math.pow(1 - kickPhase, 3.6) * (sectionCycle === 3 && Math.floor(beatInBar) % 2 === 1 ? 0.35 : 1);
+
+    // Snare / clap on beats 2 and 4 (+ double snare roll at end of build bar)
+    const snareDist = Math.min(Math.abs(beatInBar - 1), Math.abs(beatInBar - 3));
+    const buildRoll = sectionCycle === 1 && phrasePhase > 0.78 ? Math.pow(1 - ((beatPos * 4) % 1), 2.5) * 0.75 : 0;
+    const snare = (snareDist < 0.38 ? Math.pow(1 - snareDist / 0.38, 3.0) : 0) * 0.9 + buildRoll;
+
+    // Syncopated 16th-note hi-hats + sparkling melody harmonics
+    const hatPhase = (beatPos * 4) % 1;
+    const hatAccent = Math.floor(beatPos * 4) % 4 === 2 ? 1.0 : 0.45;
+    const hat = Math.pow(1 - hatPhase, 4.0) * hatAccent * danceBase;
+
+    const melodyFreqCenter = 0.14 + 0.12 * (0.5 + 0.5 * Math.sin(nowSec * 0.7 + Math.floor(beatPos * 0.5) * 0.9));
+    const energy = Math.min(1.25, energyBase * sectionMult);
+    const pulse = Math.min(1, kick * energy * 0.92 + snare * 0.38);
+
+    for (let i = 0; i < this.freqData.length; i++) {
+      const norm = i / this.freqData.length;
+      const subBass = Math.exp(-norm * 14) * (92 + kick * 165 * sectionMult);
+      const midBody =
+        Math.exp(-Math.pow((norm - melodyFreqCenter) * 9, 2)) *
+        (65 + snare * 125 + Math.sin(nowSec * 6.5 + i * 0.19) * 44) *
+        energy;
+      const airSparkle =
+        Math.exp(-Math.pow((norm - 0.42) * 5.2, 2)) *
+        (36 + hat * 125 + Math.cos(nowSec * 11.5 + i * 0.27) * 34);
+      this.freqData[i] = Math.max(0, Math.min(255, Math.round(subBass + midBody + airSparkle)));
+    }
+
+    const harmonicShift = 4 + (barIndex % 4) * 2;
+    const waveMod = 10 + (sectionCycle === 2 ? 6 : 2);
+    for (let i = 0; i < this.timeData.length; i++) {
+      const t = i / this.timeData.length;
+      const wave =
+        Math.sin(t * Math.PI * harmonicShift + nowSec * waveMod) * (32 + kick * 68) * sectionMult +
+        Math.sin(t * Math.PI * (harmonicShift * 2.5 + 3) - nowSec * 13.5) * (16 + snare * 44) +
+        Math.cos(t * Math.PI * 29 + nowSec * 19) * (6 + hat * 24);
+      this.timeData[i] = Math.max(0, Math.min(255, Math.round(128 + wave)));
+    }
+
+    return {
+      freqData: this.freqData,
+      timeData: this.timeData,
+      bass: Math.min(1, 0.22 * sectionMult + kick * 0.78 * sectionMult),
+      mid: Math.min(1, 0.24 * sectionMult + snare * 0.58 + Math.abs(Math.sin(nowSec * 2.4)) * 0.22),
+      treble: Math.min(1, 0.16 + hat * 0.68 + Math.abs(Math.cos(nowSec * 4.7)) * 0.16),
+      rms: Math.min(1, 0.25 * sectionMult + pulse * 0.58),
+      beat: Math.min(1, pulse),
+      sampleRate,
+      isSignalActive: true,
+    };
+  }
+
   public readFrame(): AudioFrame {
     const sampleRate = this.ctx?.sampleRate ?? 44100;
 
     // Spotify beat-synced visualization envelope when synced to remote Spotify player
     if (this.inputKind === 'spotify-sync' && this.spotifySyncParams.active && this.isPlaying) {
-      const nowSec = performance.now() / 1000;
-      const beatHz = this.spotifySyncParams.bpm / 60;
-      const beatPhase = (nowSec * beatHz) % 1;
-      const pulse = Math.pow(1 - beatPhase, 3) * this.spotifySyncParams.energy;
-      const energy = this.spotifySyncParams.energy;
-
-      for (let i = 0; i < this.freqData.length; i++) {
-        const norm = i / this.freqData.length;
-        const lowBoost = Math.exp(-norm * 10) * (150 + pulse * 105);
-        const midWave =
-          Math.exp(-Math.pow((norm - 0.16) * 8, 2)) *
-          (95 + Math.sin(nowSec * 5 + i * 0.15) * 45) *
-          energy;
-        const highShimmer =
-          Math.exp(-Math.pow((norm - 0.45) * 5, 2)) *
-          (55 + Math.cos(nowSec * 9 + i * 0.25) * 35) *
-          this.spotifySyncParams.danceability;
-        this.freqData[i] = Math.max(0, Math.min(255, Math.round(lowBoost + midWave + highShimmer)));
-      }
-
-      for (let i = 0; i < this.timeData.length; i++) {
-        const t = i / this.timeData.length;
-        const wave =
-          Math.sin(t * Math.PI * 6 + nowSec * 12) * 55 * (0.4 + pulse) +
-          Math.sin(t * Math.PI * 18 - nowSec * 8) * 28 * energy;
-        this.timeData[i] = Math.max(0, Math.min(255, Math.round(128 + wave)));
-      }
-
-      return {
-        freqData: this.freqData,
-        timeData: this.timeData,
-        bass: Math.min(1, 0.35 + pulse * 0.75),
-        mid: Math.min(1, 0.3 + energy * 0.45),
-        treble: Math.min(1, 0.2 + this.spotifySyncParams.danceability * 0.4),
-        rms: Math.min(1, 0.3 + pulse * 0.5),
-        beat: pulse,
+      return this.synthesizeMusicalFrame(
+        this.spotifySyncParams.bpm,
+        this.spotifySyncParams.energy,
+        this.spotifySyncParams.danceability,
         sampleRate,
-        isSignalActive: true,
-      };
+      );
     }
 
     if (this.analyser && this.isPlaying) {
       // If browser/Discord iframe autoplay policy holds AudioContext suspended until first click,
-      // emit a smooth BPM-synced pulse so the visualizer stays immediately vibrant and alive.
+      // emit a dynamic multi-bar BPM-synced frame so the visualizer stays immediately vivid.
       if (this.ctx && this.ctx.state !== 'running') {
         const cfg = SYNTH_CONFIGS[this.synthPreset] ?? SYNTH_CONFIGS['y2k-trance'];
-        const nowSec = performance.now() / 1000;
-        const beatHz = cfg.bpm / 60;
-        const beatPhase = (nowSec * beatHz) % 1;
-        const pulse = Math.pow(1 - beatPhase, 3) * 0.82;
-
-        for (let i = 0; i < this.freqData.length; i++) {
-          const norm = i / this.freqData.length;
-          const lowBoost = Math.exp(-norm * 9) * (130 + pulse * 115);
-          const midWave =
-            Math.exp(-Math.pow((norm - 0.17) * 7.5, 2)) *
-            (85 + Math.sin(nowSec * 4.5 + i * 0.14) * 42);
-          const highShimmer =
-            Math.exp(-Math.pow((norm - 0.44) * 5, 2)) *
-            (48 + Math.cos(nowSec * 8.2 + i * 0.22) * 30);
-          this.freqData[i] = Math.max(0, Math.min(255, Math.round(lowBoost + midWave + highShimmer)));
-        }
-
-        for (let i = 0; i < this.timeData.length; i++) {
-          const t = i / this.timeData.length;
-          const wave =
-            Math.sin(t * Math.PI * 6 + nowSec * 11) * 52 * (0.42 + pulse) +
-            Math.sin(t * Math.PI * 16 - nowSec * 7.5) * 24;
-          this.timeData[i] = Math.max(0, Math.min(255, Math.round(128 + wave)));
-        }
-
-        return {
-          freqData: this.freqData,
-          timeData: this.timeData,
-          bass: Math.min(1, 0.34 + pulse * 0.72),
-          mid: 0.48 + Math.sin(nowSec * 3.1) * 0.14,
-          treble: 0.34 + Math.cos(nowSec * 5.2) * 0.12,
-          rms: Math.min(1, 0.32 + pulse * 0.48),
-          beat: pulse,
-          sampleRate,
-          isSignalActive: true,
-        };
+        return this.synthesizeMusicalFrame(cfg.bpm, 0.86, 0.76, sampleRate);
       }
 
       this.analyser.getByteFrequencyData(this.freqData);
@@ -680,12 +699,23 @@ export class PulseAudioEngine {
       }
       const rms = Math.min(1, Math.sqrt(sqSum / (this.timeData.length / 4)) * 2.1);
 
-      const delta = bass - this.prevBass;
-      this.prevBass = bass * 0.7 + this.prevBass * 0.3;
-      if (delta > 0.08 && bass > 0.25) {
-        this.beatDecay = Math.min(1, this.beatDecay + delta * 3.2);
+      // Adaptive beat + snare onset detector (catches kicks & snares cleanly across all genres & volumes)
+      const bassDelta = bass - this.prevBass;
+      const midDelta = mid - this.prevMid;
+      this.prevBass = bass * 0.55 + this.prevBass * 0.45;
+      this.prevMid = mid * 0.55 + this.prevMid * 0.45;
+      this.avgBass = this.avgBass * 0.97 + bass * 0.03;
+
+      const kickRatio = bass / Math.max(0.08, this.avgBass);
+      const isKick = (bassDelta > 0.045 && bass > 0.16) || (kickRatio > 1.28 && bassDelta > 0.02);
+      const isSnare = midDelta > 0.055 && mid > 0.14;
+
+      if (isKick) {
+        this.beatDecay = Math.min(1, Math.max(this.beatDecay, 0.55 + bassDelta * 3.8));
+      } else if (isSnare) {
+        this.beatDecay = Math.min(1, Math.max(this.beatDecay, 0.38 + midDelta * 2.6));
       } else {
-        this.beatDecay *= 0.88;
+        this.beatDecay *= 0.85;
       }
 
       return {

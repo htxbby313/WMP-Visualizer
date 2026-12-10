@@ -661,10 +661,13 @@ export default function App() {
     };
   }, [notify, refreshPlatformStatus, refreshSpotifyNowPlaying, refreshSpotifyPlaylists, initSpotifyWebPlayer]);
 
+  const playRequestIdRef = useRef(0);
+
   const playTrack = useCallback(
     async (track: Track) => {
+      const requestId = ++playRequestIdRef.current;
       setCurrentTrack(track);
-      setDurationSec(track.durationSec);
+      setDurationSec(track.durationSec || 30);
       setCurrentSec(0);
 
       if (track.platform === 'synth' && track.synthPresetId) {
@@ -695,6 +698,7 @@ export default function App() {
               deviceId: spotifyDeviceIdRef.current,
             }),
           });
+          if (requestId !== playRequestIdRef.current) return;
           if (resp.ok) {
             audioEngine.stopAllPlayback();
             audioEngine.setSpotifySyncPulse(true, track.bpm ?? 120, 0.76, 0.7);
@@ -713,10 +717,13 @@ export default function App() {
         }
       }
 
+      if (requestId !== playRequestIdRef.current) return;
+
       if (track.audioUrl) {
         try {
           void pauseSpotifyWebPlayer();
           await audioEngine.playAudioUrl(track.audioUrl);
+          if (requestId !== playRequestIdRef.current) return;
           setInputKind('file-or-stream');
           setIsPlaying(true);
           publishRoomUpdate({
@@ -726,6 +733,7 @@ export default function App() {
             trackId: track.id,
           });
         } catch {
+          if (requestId !== playRequestIdRef.current) return;
           setIsPlaying(false);
           notify('Playback was blocked or the stream could not be decoded. Click Play to retry.');
         }
@@ -735,8 +743,10 @@ export default function App() {
       // Fallback stream lookup for Spotify directory tracks when Spotify Premium Web Player isn't active
       if (track.platform === 'spotify') {
         try {
+          void pauseSpotifyWebPlayer();
           const cleanArtist = track.artist.split('·')[0].trim();
           const resp = await fetch(`/api/catalog/search?q=${encodeURIComponent(`${track.title} ${cleanArtist}`)}`);
+          if (requestId !== playRequestIdRef.current) return;
           if (resp.ok) {
             const data = (await resp.json()) as { tracks?: Array<{ previewUrl?: string }> };
             const previewUrl = data.tracks?.find((t) => t.previewUrl)?.previewUrl;
@@ -744,7 +754,9 @@ export default function App() {
               const streamUrl = `/api/audio-proxy?url=${encodeURIComponent(previewUrl)}`;
               setPlaylist((prev) => prev.map((t) => (t.id === track.id ? { ...t, audioUrl: streamUrl } : t)));
               setCurrentTrack((prev) => (prev.id === track.id ? { ...prev, audioUrl: streamUrl } : prev));
+              setDurationSec(30);
               await audioEngine.playAudioUrl(streamUrl);
+              if (requestId !== playRequestIdRef.current) return;
               setInputKind('file-or-stream');
               setIsPlaying(true);
               publishRoomUpdate({
@@ -761,6 +773,8 @@ export default function App() {
         }
       }
 
+      if (requestId !== playRequestIdRef.current) return;
+      setIsPlaying(false);
       notify('Connect Spotify Premium (or click Listen to Browser Tab) to play this track.');
     },
     [notify, publishRoomUpdate, sessionToken],
@@ -811,11 +825,12 @@ export default function App() {
   const handleNextRef = useRef<() => void>(() => {});
 
   const handleNext = useCallback(() => {
-    if (activeRoomId && roomConnected && !repeat && !shuffle) {
-      sendRoomCommand('V!Next');
+    if (playlist.length === 0) {
+      if (activeRoomId && roomConnected) {
+        sendRoomCommand('V!Next');
+      }
       return;
     }
-    if (playlist.length === 0) return;
     if (repeat) {
       void playTrack(currentTrack);
       return;
@@ -833,11 +848,12 @@ export default function App() {
   handleNextRef.current = handleNext;
 
   const handlePrev = useCallback(() => {
-    if (activeRoomId && roomConnected) {
-      sendRoomCommand('V!Prev');
+    if (playlist.length === 0) {
+      if (activeRoomId && roomConnected) {
+        sendRoomCommand('V!Prev');
+      }
       return;
     }
-    if (playlist.length === 0) return;
     const idx = playlist.findIndex((t) => t.id === currentTrack.id);
     const prevIdx = idx <= 0 ? playlist.length - 1 : idx - 1;
     void playTrack(playlist[prevIdx]);
@@ -855,8 +871,20 @@ export default function App() {
   }, [notify]);
 
   useEffect(() => {
+    if (!isPlaying) return;
     const timer = window.setInterval(() => {
-      if (!isPlaying) return;
+      if (inputKind === 'spotify-sync' || inputKind === 'tab-capture' || inputKind === 'mic-capture') {
+        setCurrentSec((prev) => {
+          const next = prev + 0.25;
+          if (inputKind === 'spotify-sync' && durationSec > 0 && next >= durationSec) {
+            // Auto-advance when a Spotify Web Player track reaches the end
+            window.setTimeout(() => handleNextRef.current(), 0);
+            return durationSec;
+          }
+          return next;
+        });
+        return;
+      }
       const timing = audioEngine.getTiming();
       setCurrentSec(timing.currentSec);
       if (timing.durationSec > 0) {
@@ -864,7 +892,7 @@ export default function App() {
       }
     }, 250);
     return () => window.clearInterval(timer);
-  }, [isPlaying]);
+  }, [isPlaying, inputKind, durationSec]);
 
   const handleStartTabCapture = async () => {
     const res = await audioEngine.startTabAudioCapture();
@@ -997,12 +1025,16 @@ export default function App() {
     audioEngine.setSpotifySyncPulse(true, bpm, energy, danceability);
     setInputKind('spotify-sync');
     setIsPlaying(true);
+    const syncedDurationSec = Math.round(np.track.durationMs / 1000);
+    const syncedProgressSec = Math.round((np.progressMs ?? 0) / 1000);
+    setDurationSec(syncedDurationSec);
+    setCurrentSec(syncedProgressSec);
     setCurrentTrack({
       id: `sp-${np.track.id}`,
       title: np.track.title,
       artist: np.track.artist,
       album: np.track.album,
-      durationSec: Math.round(np.track.durationMs / 1000),
+      durationSec: syncedDurationSec,
       platform: 'spotify',
       artworkUrl: np.track.artworkUrl,
       externalUrl: np.track.externalUrl,
@@ -1031,7 +1063,7 @@ export default function App() {
       publishRoomUpdate({ isPlaying: true });
       return;
     }
-    if (!isPlaying && currentTrack.audioUrl && inputKind !== 'file-or-stream') {
+    if (!isPlaying && (currentTrack.platform === 'spotify' || (currentTrack.audioUrl && inputKind !== 'file-or-stream'))) {
       await playTrack(currentTrack);
       return;
     }

@@ -1,10 +1,13 @@
 import { useState } from 'react';
 import {
+  Info,
   ListMusic,
   Palette,
   Pause,
   Play,
   Repeat,
+  RotateCcw,
+  RotateCw,
   Shuffle,
   SkipBack,
   SkipForward,
@@ -13,10 +16,18 @@ import {
   Terminal,
   Volume2,
   VolumeX,
+  X,
 } from 'lucide-react';
 import { formatTimecode, getPlatformLabel, type PlayerSkinConfig } from '../lib/skins';
-import type { AudioInputKind, Track } from '../types/player';
+import type { AudioInputKind, SpotifyPlaybackRestrictions, Track } from '../types/player';
 import { PWAInstallButton } from './PWAInstallButton';
+import {
+  SpotifyActionLink,
+  SpotifyArtwork,
+  SpotifyExplicitBadge,
+  SpotifyIcon,
+  SpotifyLikeButton,
+} from './SpotifyBrand';
 
 interface MediaDeckProps {
   skin: PlayerSkinConfig;
@@ -30,6 +41,13 @@ interface MediaDeckProps {
   shuffle: boolean;
   repeat: boolean;
   activeDrawer: 'none' | 'playlist' | 'eq' | 'settings' | 'commands';
+  spotifyConnected?: boolean;
+  spotifyRestrictions?: SpotifyPlaybackRestrictions;
+  spotifyCanSeek?: boolean;
+  spotifyLiked?: boolean;
+  spotifyLikeBusy?: boolean;
+  onToggleSpotifyLike?: () => void;
+  onSkipSeconds?: (deltaSec: number) => void;
   onTogglePlay: () => void;
   onStop: () => void;
   onPrev: () => void;
@@ -54,6 +72,13 @@ export function MediaDeck({
   shuffle,
   repeat,
   activeDrawer,
+  spotifyConnected = false,
+  spotifyRestrictions,
+  spotifyCanSeek = true,
+  spotifyLiked = false,
+  spotifyLikeBusy = false,
+  onToggleSpotifyLike,
+  onSkipSeconds,
   onTogglePlay,
   onStop,
   onPrev,
@@ -66,8 +91,27 @@ export function MediaDeck({
   onToggleDrawer,
 }: MediaDeckProps) {
   const [showRemaining, setShowRemaining] = useState(false);
+  const [showFullMeta, setShowFullMeta] = useState(false);
 
   const isLiveCapture = inputKind === 'tab-capture' || inputKind === 'mic-capture';
+  const isSpotifyTrack = currentTrack.platform === 'spotify';
+  const isSpotifyEpisode =
+    isSpotifyTrack &&
+    (currentTrack.mediaType === 'episode' || Boolean(currentTrack.spotifyUri?.startsWith('spotify:episode:')));
+
+  // Per Spotify guidelines: when seeking is restricted (Spotify Free or external info-only),
+  // progress bar must be information-only with no indication that the user can seek.
+  const isSeekRestricted =
+    isLiveCapture ||
+    (isSpotifyTrack && inputKind === 'spotify-sync' && (Boolean(spotifyRestrictions?.seeking) || !spotifyCanSeek));
+
+  const isPrevDisabled = isSpotifyTrack && inputKind === 'spotify-sync' && Boolean(spotifyRestrictions?.skippingPrev);
+  const isNextDisabled = isSpotifyTrack && inputKind === 'spotify-sync' && Boolean(spotifyRestrictions?.skippingNext);
+  const isShuffleDisabled =
+    isSpotifyTrack && inputKind === 'spotify-sync' && Boolean(spotifyRestrictions?.togglingShuffle);
+  const isRepeatDisabled =
+    isSpotifyTrack && inputKind === 'spotify-sync' && Boolean(spotifyRestrictions?.togglingRepeat);
+
   const progressPct = isLiveCapture
     ? 100
     : durationSec > 0
@@ -80,84 +124,262 @@ export function MediaDeck({
       ? `-${formatTimecode(Math.max(0, durationSec - currentSec))}`
       : formatTimecode(currentSec);
 
+  const hasLongMetadata =
+    currentTrack.title.length > 23 ||
+    currentTrack.artist.length > 18 ||
+    Boolean(currentTrack.album && currentTrack.album.length > 25);
+
   return (
     <div
-      className={`${skin.chassisBg} wmp-ribbon-bar border-t ${skin.chassisBorder} select-none`}
+      className={`${skin.chassisBg} wmp-ribbon-bar border-t ${skin.chassisBorder} select-none relative`}
       aria-label="Windows Media Player transport bar"
     >
-      {/* Classic WMP Recessed Seek Scrubber Groove along top edge */}
-      <div className="relative h-3 bg-black/80 bevel-recessed group flex items-center px-0.5">
+      {/* Full-Metadata Popover (ensures truncated Spotify metadata can always be viewed in full) */}
+      {showFullMeta && (
+        <div
+          role="dialog"
+          aria-label="Full track metadata"
+          style={
+            isSpotifyTrack
+              ? { fontFamily: "system-ui, -apple-system, 'Helvetica Neue', Helvetica, Arial, sans-serif" }
+              : undefined
+          }
+          className={`absolute left-3.5 bottom-full mb-2 z-30 max-w-sm w-[calc(100%-1.75rem)] rounded-md border border-white/20 p-3.5 shadow-2xl ${
+            isSpotifyTrack ? 'bg-[#191414]' : 'bg-zinc-950/95 backdrop-blur-md'
+          }`}
+        >
+          <div className="flex items-start justify-between gap-3">
+            <div className="flex items-start gap-3 min-w-0">
+              {isSpotifyTrack && (
+                <SpotifyArtwork
+                  src={currentTrack.artworkUrl}
+                  alt={currentTrack.title}
+                  sizeClass="w-12 h-12"
+                  href={currentTrack.externalUrl}
+                />
+              )}
+              <div className="min-w-0 space-y-1">
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  <p className="text-sm font-semibold text-white break-words leading-snug">{currentTrack.title}</p>
+                  {currentTrack.explicit && <SpotifyExplicitBadge />}
+                </div>
+                <p className="text-xs text-slate-300 break-words">
+                  {isSpotifyEpisode ? currentTrack.showName || currentTrack.artist : currentTrack.artist}
+                </p>
+                {currentTrack.album && !isSpotifyEpisode && (
+                  <p className="text-[11px] text-slate-400 break-words">{currentTrack.album}</p>
+                )}
+                {isSpotifyTrack && (
+                  <div className="pt-1.5 flex items-center gap-3">
+                    <SpotifyActionLink
+                      href={currentTrack.externalUrl}
+                      label="LISTEN ON SPOTIFY"
+                      showIcon
+                      iconColor="green"
+                    />
+                  </div>
+                )}
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowFullMeta(false)}
+              aria-label="Close full metadata"
+              className="text-slate-400 hover:text-white cursor-pointer shrink-0 p-1"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Classic WMP Recessed Progress / Seek Groove along top edge */}
+      <div
+        className={`relative h-3 bg-black/80 bevel-recessed group flex items-center px-0.5 ${
+          isSeekRestricted ? 'cursor-default' : ''
+        }`}
+        aria-readonly={isSeekRestricted ? 'true' : undefined}
+        title={isSeekRestricted && isSpotifyTrack ? 'Playback progress (read-only)' : 'Seek playback position'}
+      >
         <div
           className="h-1.5 rounded-r-full transition-[width] duration-150 shadow-[0_0_8px_rgba(56,189,248,0.55)]"
           style={{
             width: `${progressPct}%`,
-            background: `linear-gradient(90deg, ${skin.accentSecondaryHex}, ${skin.accentHex})`,
+            background: isSpotifyTrack
+              ? '#1ED760'
+              : `linear-gradient(90deg, ${skin.accentSecondaryHex}, ${skin.accentHex})`,
           }}
         />
-        <input
-          type="range"
-          min="0"
-          max={Math.max(1, durationSec)}
-          step="0.5"
-          disabled={isLiveCapture}
-          value={isLiveCapture ? 1 : Math.min(durationSec, currentSec)}
-          onChange={(e) => onSeek(Number(e.target.value))}
-          aria-label="Track playback position"
-          className="absolute inset-0 w-full h-full opacity-0 cursor-pointer disabled:cursor-default"
-        />
+        {!isSeekRestricted && (
+          <input
+            type="range"
+            min="0"
+            max={Math.max(1, durationSec)}
+            step="0.5"
+            value={Math.min(durationSec, currentSec)}
+            onChange={(e) => onSeek(Number(e.target.value))}
+            aria-label="Track playback position"
+            className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
+          />
+        )}
       </div>
 
       {/* Main Sculpted 3D Beveled WMP Control Ribbon */}
       <div className="px-3.5 sm:px-5 py-2.5 grid grid-cols-1 md:grid-cols-12 items-center gap-3">
-        {/* Left: Recessed Glossy WMP LCD Track Readout & Timecode */}
-        <div className="md:col-span-4 wmp-lcd-bevel rounded-md px-3 py-1.5 flex items-center justify-between gap-3 min-w-0">
-          <div className="min-w-0">
-            <p className="text-sm font-medium text-white truncate leading-tight">{currentTrack.title}</p>
-            <p className="text-[11px] text-slate-400 truncate mt-0.5">
-              {currentTrack.artist} · {getPlatformLabel(currentTrack.platform)}
-            </p>
+        {/* Left: Recessed Glossy WMP LCD Track Readout & Spotify Attribution */}
+        <div
+          style={
+            isSpotifyTrack
+              ? { fontFamily: "system-ui, -apple-system, 'Helvetica Neue', Helvetica, Arial, sans-serif" }
+              : undefined
+          }
+          className={`md:col-span-5 rounded-md px-3 py-1.5 flex items-center justify-between gap-2.5 min-w-0 ${
+            isSpotifyTrack ? 'bg-[#191414] border border-white/15 shadow-inner' : 'wmp-lcd-bevel'
+          }`}
+        >
+          <div className="flex items-center gap-2.5 min-w-0 flex-1">
+            {isSpotifyTrack && (
+              <SpotifyArtwork
+                src={currentTrack.artworkUrl}
+                alt={currentTrack.title}
+                sizeClass="w-10 h-10"
+                href={currentTrack.externalUrl}
+              />
+            )}
+
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-1.5 min-w-0">
+                <p
+                  title={currentTrack.title}
+                  className={`text-sm font-medium text-white leading-tight ${
+                    isSpotifyEpisode ? 'line-clamp-2' : 'truncate'
+                  }`}
+                >
+                  {currentTrack.title}
+                </p>
+                {currentTrack.explicit && <SpotifyExplicitBadge />}
+                {hasLongMetadata && (
+                  <button
+                    type="button"
+                    onClick={() => setShowFullMeta((prev) => !prev)}
+                    aria-label="View full track metadata"
+                    title="View full track metadata"
+                    className="text-slate-400 hover:text-white cursor-pointer shrink-0"
+                  >
+                    <Info className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+
+              <div className="flex items-center gap-2 mt-0.5 min-w-0">
+                <p
+                  title={isSpotifyEpisode ? currentTrack.showName || currentTrack.artist : currentTrack.artist}
+                  className="text-[11px] text-slate-300 truncate"
+                >
+                  {isSpotifyEpisode
+                    ? currentTrack.showName || currentTrack.artist
+                    : isSpotifyTrack
+                      ? currentTrack.artist
+                      : `${currentTrack.artist} · ${getPlatformLabel(currentTrack.platform)}`}
+                </p>
+
+                {isSpotifyTrack && (
+                  <SpotifyActionLink
+                    href={currentTrack.externalUrl}
+                    label="OPEN SPOTIFY"
+                    className="hidden sm:inline-flex text-[10px]"
+                  />
+                )}
+              </div>
+            </div>
           </div>
-          <button
-            type="button"
-            onClick={() => setShowRemaining((prev) => !prev)}
-            title="Click to toggle elapsed or remaining time"
-            className={`font-mono-tabular text-xs shrink-0 cursor-pointer hover:text-white ${skin.lcdText}`}
-          >
-            {displayTime}
-            {!isLiveCapture && durationSec > 0 ? ` / ${formatTimecode(durationSec)}` : ''}
-          </button>
+
+          <div className="flex items-center gap-2 shrink-0">
+            {isSpotifyTrack && spotifyConnected && currentTrack.spotifyId && onToggleSpotifyLike && (
+              <SpotifyLikeButton
+                liked={spotifyLiked}
+                busy={spotifyLikeBusy}
+                isEpisode={isSpotifyEpisode}
+                onClick={onToggleSpotifyLike}
+              />
+            )}
+
+            {isSpotifyTrack && (
+              <a
+                href={currentTrack.externalUrl || 'https://open.spotify.com'}
+                target="_blank"
+                rel="noopener noreferrer"
+                title="LISTEN ON SPOTIFY"
+                aria-label="Listen on Spotify"
+                className="shrink-0 p-1 rounded-sm hover:bg-white/10 transition-colors"
+              >
+                <SpotifyIcon size={21} color="green" />
+              </a>
+            )}
+
+            <button
+              type="button"
+              onClick={() => setShowRemaining((prev) => !prev)}
+              title="Click to toggle elapsed or remaining time"
+              className={`font-mono-tabular text-xs shrink-0 cursor-pointer hover:text-white ${
+                isSpotifyTrack ? 'text-slate-200' : skin.lcdText
+              }`}
+            >
+              {displayTime}
+              {!isLiveCapture && durationSec > 0 ? ` / ${formatTimecode(durationSec)}` : ''}
+            </button>
+          </div>
         </div>
 
         {/* Center: Tactile Beveled Hardware Transport Buttons & Recessed Glass Play Orb */}
-        <div className="md:col-span-4 flex items-center justify-center gap-2 sm:gap-2.5">
-          <button
-            type="button"
-            onClick={onToggleShuffle}
-            aria-label="Shuffle"
-            title="Shuffle"
-            className={`h-9 w-9 flex items-center justify-center rounded-full cursor-pointer ${
-              shuffle ? `wmp-btn-active ${skin.accentTextClass}` : 'wmp-btn text-slate-300 hover:text-white'
-            }`}
-          >
-            <Shuffle className="w-3.5 h-3.5" />
-          </button>
+        <div className="md:col-span-3 flex items-center justify-center gap-1.5 sm:gap-2">
+          {isSpotifyEpisode && onSkipSeconds ? (
+            <button
+              type="button"
+              onClick={() => onSkipSeconds(-15)}
+              aria-label="Seek back 15 seconds"
+              title="Back 15 seconds"
+              className="h-9 px-2 flex items-center justify-center gap-0.5 rounded-full wmp-btn text-slate-200 hover:text-white text-[11px] font-mono cursor-pointer"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>15</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled={isShuffleDisabled}
+              onClick={onToggleShuffle}
+              aria-label="Shuffle"
+              title={isShuffleDisabled ? 'Shuffle is restricted on Spotify Free' : 'Shuffle'}
+              className={`h-9 w-9 flex items-center justify-center rounded-full cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed ${
+                shuffle && !isShuffleDisabled
+                  ? `wmp-btn-active ${skin.accentTextClass}`
+                  : 'wmp-btn text-slate-300 hover:text-white'
+              }`}
+            >
+              <Shuffle className="w-3.5 h-3.5" />
+            </button>
+          )}
+
+          {!isSpotifyEpisode && (
+            <button
+              type="button"
+              onClick={onStop}
+              aria-label="Stop"
+              title="Stop"
+              className="h-9 w-9 flex items-center justify-center rounded-full wmp-btn text-slate-200 hover:text-white cursor-pointer"
+            >
+              <Square className="w-3.5 h-3.5 fill-current" />
+            </button>
+          )}
 
           <button
             type="button"
-            onClick={onStop}
-            aria-label="Stop"
-            title="Stop"
-            className="h-9 w-9 flex items-center justify-center rounded-full wmp-btn text-slate-200 hover:text-white cursor-pointer"
-          >
-            <Square className="w-3.5 h-3.5 fill-current" />
-          </button>
-
-          <button
-            type="button"
+            disabled={isPrevDisabled}
             onClick={onPrev}
             aria-label="Previous track"
-            title="Previous (v!prev)"
-            className="h-10 w-10 flex items-center justify-center rounded-full wmp-btn text-slate-100 hover:text-white cursor-pointer"
+            title={isPrevDisabled ? 'Previous track is restricted on Spotify Free' : 'Previous (v!prev)'}
+            className="h-10 w-10 flex items-center justify-center rounded-full wmp-btn text-slate-100 hover:text-white cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed"
           >
             <SkipBack className="w-4 h-4 fill-current" />
           </button>
@@ -181,25 +403,42 @@ export function MediaDeck({
 
           <button
             type="button"
+            disabled={isNextDisabled}
             onClick={onNext}
             aria-label="Next track"
-            title="Next (v!next)"
-            className="h-10 w-10 flex items-center justify-center rounded-full wmp-btn text-slate-100 hover:text-white cursor-pointer"
+            title={isNextDisabled ? 'Next track is restricted on Spotify Free' : 'Next (v!next)'}
+            className="h-10 w-10 flex items-center justify-center rounded-full wmp-btn text-slate-100 hover:text-white cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed"
           >
             <SkipForward className="w-4 h-4 fill-current" />
           </button>
 
-          <button
-            type="button"
-            onClick={onToggleRepeat}
-            aria-label="Repeat"
-            title="Repeat"
-            className={`h-9 w-9 flex items-center justify-center rounded-full cursor-pointer ${
-              repeat ? `wmp-btn-active ${skin.accentTextClass}` : 'wmp-btn text-slate-300 hover:text-white'
-            }`}
-          >
-            <Repeat className="w-3.5 h-3.5" />
-          </button>
+          {isSpotifyEpisode && onSkipSeconds ? (
+            <button
+              type="button"
+              onClick={() => onSkipSeconds(15)}
+              aria-label="Seek forward 15 seconds"
+              title="Forward 15 seconds"
+              className="h-9 px-2 flex items-center justify-center gap-0.5 rounded-full wmp-btn text-slate-200 hover:text-white text-[11px] font-mono cursor-pointer"
+            >
+              <span>15</span>
+              <RotateCw className="w-3.5 h-3.5" />
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled={isRepeatDisabled}
+              onClick={onToggleRepeat}
+              aria-label="Repeat"
+              title={isRepeatDisabled ? 'Repeat is restricted on Spotify Free' : 'Repeat'}
+              className={`h-9 w-9 flex items-center justify-center rounded-full cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed ${
+                repeat && !isRepeatDisabled
+                  ? `wmp-btn-active ${skin.accentTextClass}`
+                  : 'wmp-btn text-slate-300 hover:text-white'
+              }`}
+            >
+              <Repeat className="w-3.5 h-3.5" />
+            </button>
+          )}
         </div>
 
         {/* Right: Beveled Volume + Hardware Drawer Toggles (V! Commands, Queue, EQ, Paint Tray) */}
@@ -222,7 +461,7 @@ export function MediaDeck({
               value={muted ? 0 : volume}
               onChange={(e) => onVolumeChange(Number(e.target.value))}
               aria-label="Volume"
-              className="retro-slider w-18 sm:w-22"
+              className="retro-slider w-16 sm:w-20"
             />
           </div>
 

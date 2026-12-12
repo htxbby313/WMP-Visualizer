@@ -40,6 +40,27 @@ const VALID_VISUALIZER_MODES = new Set([
   'liquid-chrome',
   'optical-vortex',
   'escher-cubes',
+  'optical-beans',
+  'cafe-wall',
+  'optical-chess',
+  'optical-curves',
+  'kametanjo',
+  'optical-lines',
+  'escher-color',
+  'escher-weave',
+  'vitriol-mandala',
+  'prayer-wheel',
+  'all-seeing-eye',
+  'neon-heart',
+  'bio-cells',
+  'cloud-drift',
+  'chroma-wash',
+  'reef-aquarium',
+  'moss-scales',
+  'ancient-ruins',
+  'mosaic-kite',
+  'iron-wrenches',
+  'retro-mask',
   'alchemy',
   'milkdrop-vortex',
   'starfield-tunnel',
@@ -97,6 +118,10 @@ interface RoomQueueTrack {
   synthPresetId?: 'y2k-trance' | 'jungle-97' | 'acid-303' | 'triphop-01';
   requestedBy?: string;
   spotifyUri?: string;
+  spotifyId?: string;
+  explicit?: boolean;
+  mediaType?: 'track' | 'episode';
+  showName?: string;
 }
 
 const BUILTIN_ROOM_DEMO_TRACKS: RoomQueueTrack[] = [
@@ -151,6 +176,27 @@ const VISUALIZER_STYLE_ALIASES: Array<{ id: string; aliases: string[] }> = [
   { id: 'liquid-chrome', aliases: ['chrome', 'liquid-chrome', 'mercury', 'metal'] },
   { id: 'optical-vortex', aliases: ['vortex', 'optical', 'optical-vortex', 'hypno'] },
   { id: 'escher-cubes', aliases: ['escher', 'cubes', 'escher-cubes', 'cube'] },
+  { id: 'optical-beans', aliases: ['beans', 'optical-beans'] },
+  { id: 'cafe-wall', aliases: ['cafe', 'cafe-wall', 'wall'] },
+  { id: 'optical-chess', aliases: ['chess', 'warp-chess', 'optical-chess'] },
+  { id: 'optical-curves', aliases: ['curves', 'optical-curves'] },
+  { id: 'kametanjo', aliases: ['kametanjo'] },
+  { id: 'optical-lines', aliases: ['parallel', 'parallel-drift', 'optical-lines'] },
+  { id: 'escher-color', aliases: ['color-cubes', 'escher-color'] },
+  { id: 'escher-weave', aliases: ['sticks', 'woven-sticks', 'escher-weave'] },
+  { id: 'vitriol-mandala', aliases: ['vitriol', 'vitriol-mandala'] },
+  { id: 'prayer-wheel', aliases: ['prayer', 'prayer-wheel', 'wheel'] },
+  { id: 'all-seeing-eye', aliases: ['eye', 'cosmic-eye', 'eyeball', 'all-seeing-eye'] },
+  { id: 'neon-heart', aliases: ['heart', 'pulse-heart', 'neon-heart'] },
+  { id: 'bio-cells', aliases: ['cells', 'bio-cells'] },
+  { id: 'cloud-drift', aliases: ['clouds', 'dream-clouds', 'cloud-drift', 'sky'] },
+  { id: 'chroma-wash', aliases: ['chroma', 'chroma-wash', 'wash', 'colors'] },
+  { id: 'reef-aquarium', aliases: ['reef', 'deep-reef', 'fish', 'reef-aquarium'] },
+  { id: 'moss-scales', aliases: ['moss', 'scales', 'organic-scales', 'moss-scales'] },
+  { id: 'ancient-ruins', aliases: ['ruins', 'ancient-ruins', 'facade'] },
+  { id: 'mosaic-kite', aliases: ['kite', 'kite-mosaic', 'mosaic-kite'] },
+  { id: 'iron-wrenches', aliases: ['gearworks', 'wrenches', 'iron-wrenches'] },
+  { id: 'retro-mask', aliases: ['mask', 'pop-mask', 'retro-mask'] },
   { id: 'alchemy', aliases: ['silk', 'liquid-silk', 'alchemy'] },
   { id: 'milkdrop-vortex', aliases: ['swirl', 'color-swirl', 'milkdrop', 'milkdrop-vortex'] },
   { id: 'starfield-tunnel', aliases: ['tunnel', 'star-tunnel', 'starfield', 'starfield-tunnel'] },
@@ -470,7 +516,7 @@ async function unpackSpotifyCollectionWithToken(
 ): Promise<{ tracks: RoomQueueTrack[]; playlistTitle?: string } | null> {
   const endpoint =
     kind === 'playlist'
-      ? `https://api.spotify.com/v1/playlists/${encodeURIComponent(id)}?fields=name,images,tracks.items(track(id,uri,name,duration_ms,preview_url,external_urls,artists(name),album(name,images)))`
+      ? `https://api.spotify.com/v1/playlists/${encodeURIComponent(id)}?fields=name,images,tracks.items(track(id,uri,name,explicit,duration_ms,preview_url,external_urls,artists(name),album(name,images)))`
       : `https://api.spotify.com/v1/albums/${encodeURIComponent(id)}`;
 
   const resp = await fetch(endpoint, { headers: { Authorization: `Bearer ${token}` } });
@@ -484,6 +530,7 @@ async function unpackSpotifyCollectionWithToken(
         id?: string;
         uri?: string;
         name?: string;
+        explicit?: boolean;
         duration_ms?: number;
         preview_url?: string | null;
         external_urls?: { spotify?: string };
@@ -493,6 +540,7 @@ async function unpackSpotifyCollectionWithToken(
           id?: string;
           uri?: string;
           name?: string;
+          explicit?: boolean;
           duration_ms?: number;
           preview_url?: string | null;
           external_urls?: { spotify?: string };
@@ -503,10 +551,11 @@ async function unpackSpotifyCollectionWithToken(
     };
   };
 
+  // Spotify Design Guidelines: never show more than 20 items in a content set
   const rawItems = (data.tracks?.items ?? [])
     .map((entry) => (kind === 'playlist' ? entry.track : entry))
     .filter((t): t is NonNullable<typeof t> => Boolean(t && t.name))
-    .slice(0, 30);
+    .slice(0, 20);
 
   if (rawItems.length === 0) return null;
   const fallbackArt = data.images?.[0]?.url || '';
@@ -526,6 +575,7 @@ async function unpackSpotifyCollectionWithToken(
 
     return {
       id: `sp-${item.id || idx}-${Date.now().toString(36)}`,
+      spotifyId: item.id,
       title,
       artist,
       album: item.album?.name || data.name || '',
@@ -535,6 +585,8 @@ async function unpackSpotifyCollectionWithToken(
       audioUrl,
       externalUrl: item.external_urls?.spotify || '',
       spotifyUri: item.uri,
+      explicit: Boolean(item.explicit),
+      mediaType: 'track' as const,
       requestedBy,
     };
   });
@@ -1528,7 +1580,7 @@ function renderPopupResultHtml(payload: {
 const SPOTIFY_AUTHORIZE_URL = 'https://accounts.spotify.com/authorize';
 const SPOTIFY_TOKEN_URL = 'https://accounts.spotify.com/api/token';
 const SPOTIFY_SCOPES =
-  'streaming user-read-email user-read-currently-playing user-read-playback-state user-modify-playback-state user-read-private playlist-read-private playlist-read-collaborative';
+  'streaming user-read-email user-read-currently-playing user-read-playback-state user-modify-playback-state user-read-private user-library-read user-library-modify playlist-read-private playlist-read-collaborative';
 const SPOTIFY_EXPIRY_MARGIN_MS = 60_000;
 
 function generatePkcePair(): { verifier: string; challenge: string } {
@@ -1996,7 +2048,7 @@ app.get('/api/spotify/now-playing', async (req: Request, res: Response) => {
   }
 
   try {
-    const resp = await fetch('https://api.spotify.com/v1/me/player', {
+    const resp = await fetch('https://api.spotify.com/v1/me/player?additional_types=track,episode', {
       headers: { Authorization: `Bearer ${token}` },
     });
 
@@ -2013,15 +2065,34 @@ app.get('/api/spotify/now-playing', async (req: Request, res: Response) => {
     const playback = (await resp.json()) as {
       is_playing: boolean;
       progress_ms?: number;
+      currently_playing_type?: string;
       device?: { name: string; volume_percent?: number };
+      actions?: {
+        disallows?: {
+          seeking?: boolean;
+          skipping_prev?: boolean;
+          skipping_next?: boolean;
+          toggling_shuffle?: boolean;
+          toggling_repeat_context?: boolean;
+          toggling_repeat_track?: boolean;
+          pausing?: boolean;
+          resuming?: boolean;
+        };
+      };
       item?: {
         id: string;
+        uri?: string;
+        type?: 'track' | 'episode';
         name: string;
+        explicit?: boolean;
         duration_ms: number;
         preview_url?: string | null;
+        audio_preview_url?: string | null;
         external_urls?: { spotify?: string };
         artists?: Array<{ name: string }>;
         album?: { name: string; images?: Array<{ url: string }> };
+        show?: { name: string; publisher?: string; images?: Array<{ url: string }> };
+        images?: Array<{ url: string }>;
       };
     };
 
@@ -2030,55 +2101,86 @@ app.get('/api/spotify/now-playing', async (req: Request, res: Response) => {
       return;
     }
 
+    const isEpisode =
+      playback.item.type === 'episode' ||
+      playback.currently_playing_type === 'episode' ||
+      Boolean(playback.item.uri?.startsWith('spotify:episode:'));
+
     let audioFeatures: { tempo: number; energy: number; danceability: number; valence: number } | null = null;
-    if (spotifyAudioFeaturesCache.has(playback.item.id)) {
-      audioFeatures = spotifyAudioFeaturesCache.get(playback.item.id) ?? null;
-    } else {
-      try {
-        const featResp = await fetch(
-          `https://api.spotify.com/v1/audio-features/${encodeURIComponent(playback.item.id)}`,
-          { headers: { Authorization: `Bearer ${token}` } },
-        );
-        if (featResp.ok) {
-          const feat = (await featResp.json()) as {
-            tempo?: number;
-            energy?: number;
-            danceability?: number;
-            valence?: number;
-          };
-          if (typeof feat.tempo === 'number') {
-            audioFeatures = {
-              tempo: feat.tempo,
-              energy: feat.energy ?? 0.65,
-              danceability: feat.danceability ?? 0.6,
-              valence: feat.valence ?? 0.5,
+    if (!isEpisode) {
+      if (spotifyAudioFeaturesCache.has(playback.item.id)) {
+        audioFeatures = spotifyAudioFeaturesCache.get(playback.item.id) ?? null;
+      } else {
+        try {
+          const featResp = await fetch(
+            `https://api.spotify.com/v1/audio-features/${encodeURIComponent(playback.item.id)}`,
+            { headers: { Authorization: `Bearer ${token}` } },
+          );
+          if (featResp.ok) {
+            const feat = (await featResp.json()) as {
+              tempo?: number;
+              energy?: number;
+              danceability?: number;
+              valence?: number;
             };
+            if (typeof feat.tempo === 'number') {
+              audioFeatures = {
+                tempo: feat.tempo,
+                energy: feat.energy ?? 0.65,
+                danceability: feat.danceability ?? 0.6,
+                valence: feat.valence ?? 0.5,
+              };
+            }
           }
+        } catch {
+          // Audio features are optional
         }
-      } catch {
-        // Audio features are optional
+        if (spotifyAudioFeaturesCache.size >= 500) {
+          const oldest = spotifyAudioFeaturesCache.keys().next().value;
+          if (oldest) spotifyAudioFeaturesCache.delete(oldest);
+        }
+        spotifyAudioFeaturesCache.set(playback.item.id, audioFeatures);
       }
-      if (spotifyAudioFeaturesCache.size >= 500) {
-        const oldest = spotifyAudioFeaturesCache.keys().next().value;
-        if (oldest) spotifyAudioFeaturesCache.delete(oldest);
-      }
-      spotifyAudioFeaturesCache.set(playback.item.id, audioFeatures);
     }
+
+    const disallows = playback.actions?.disallows ?? {};
+    const restrictions = {
+      seeking: Boolean(disallows.seeking),
+      skippingPrev: Boolean(disallows.skipping_prev),
+      skippingNext: Boolean(disallows.skipping_next),
+      togglingShuffle: Boolean(disallows.toggling_shuffle),
+      togglingRepeat: Boolean(disallows.toggling_repeat_context || disallows.toggling_repeat_track),
+      pausing: Boolean(disallows.pausing),
+      resuming: Boolean(disallows.resuming),
+    };
+
+    const showName = playback.item.show?.name || '';
+    const artistLabel = isEpisode
+      ? showName || playback.item.show?.publisher || 'Podcast'
+      : playback.item.artists?.map((a) => a.name).join(', ') || 'Unknown Artist';
+    const artworkUrl = isEpisode
+      ? playback.item.images?.[0]?.url || playback.item.show?.images?.[0]?.url || ''
+      : playback.item.album?.images?.[0]?.url || '';
 
     res.json({
       active: true,
       isPlaying: playback.is_playing,
       progressMs: playback.progress_ms ?? 0,
       deviceName: playback.device?.name ?? 'Spotify Device',
+      restrictions,
       track: {
         id: playback.item.id,
+        uri: playback.item.uri,
         title: playback.item.name,
-        artist: playback.item.artists?.map((a) => a.name).join(', ') || 'Unknown Artist',
-        album: playback.item.album?.name || '',
+        artist: artistLabel,
+        album: isEpisode ? showName : playback.item.album?.name || '',
+        showName: isEpisode ? showName : undefined,
+        mediaType: isEpisode ? 'episode' : 'track',
+        explicit: Boolean(playback.item.explicit),
         durationMs: playback.item.duration_ms,
-        artworkUrl: playback.item.album?.images?.[0]?.url || '',
-        previewUrl: playback.item.preview_url || null,
-        externalUrl: playback.item.external_urls?.spotify || '',
+        artworkUrl,
+        previewUrl: playback.item.preview_url || playback.item.audio_preview_url || null,
+        externalUrl: playback.item.external_urls?.spotify || 'https://open.spotify.com',
       },
       audioFeatures,
     });
@@ -2086,6 +2188,9 @@ app.get('/api/spotify/now-playing', async (req: Request, res: Response) => {
     res.status(502).json({ error: 'Failed to reach Spotify API.' });
   }
 });
+
+const SPOTIFY_PREMIUM_UPGRADE_MSG =
+  'Spotify Premium lets you play any track, podcast episode or audiobook, ad-free and with better audio quality. Go to spotify.com/premium to try it for free.';
 
 app.post('/api/spotify/control', async (req: Request, res: Response) => {
   const session = getSessionFromRequest(req);
@@ -2101,6 +2206,34 @@ app.post('/api/spotify/control', async (req: Request, res: Response) => {
   }
 
   const action = typeof req.body?.action === 'string' ? req.body.action : '';
+
+  if (action === 'seek') {
+    const positionMs = Number(req.body?.positionMs);
+    if (!Number.isFinite(positionMs) || positionMs < 0) {
+      res.status(400).json({ error: 'Invalid seek position.' });
+      return;
+    }
+    try {
+      const resp = await fetch(
+        `https://api.spotify.com/v1/me/player/seek?position_ms=${Math.max(0, Math.round(positionMs))}`,
+        {
+          method: 'PUT',
+          headers: { Authorization: `Bearer ${token}` },
+        },
+      );
+      if (!resp.ok && resp.status !== 204) {
+        res.status(resp.status).json({
+          error: resp.status === 403 ? SPOTIFY_PREMIUM_UPGRADE_MSG : 'Could not seek playback.',
+        });
+        return;
+      }
+      res.json({ ok: true });
+    } catch {
+      res.status(502).json({ error: 'Failed to send seek command to Spotify.' });
+    }
+    return;
+  }
+
   const allowed: Record<string, { method: 'PUT' | 'POST'; path: string }> = {
     play: { method: 'PUT', path: 'play' },
     pause: { method: 'PUT', path: 'pause' },
@@ -2121,13 +2254,84 @@ app.post('/api/spotify/control', async (req: Request, res: Response) => {
     });
     if (!resp.ok && resp.status !== 204) {
       res.status(resp.status).json({
-        error: resp.status === 403 ? 'Spotify Premium is required for remote playback controls.' : 'Control command failed.',
+        error: resp.status === 403 ? SPOTIFY_PREMIUM_UPGRADE_MSG : 'Control command failed.',
       });
       return;
     }
     res.json({ ok: true });
   } catch {
     res.status(502).json({ error: 'Failed to send command to Spotify.' });
+  }
+});
+
+// Direct Spotify Like / Unlike signaling (never stores liked tracks on partner servers)
+app.get('/api/spotify/like', async (req: Request, res: Response) => {
+  const session = getSessionFromRequest(req);
+  if (!session) {
+    res.status(401).json({ error: 'Not connected to Spotify.' });
+    return;
+  }
+  const token = await getValidSpotifyToken(session, res);
+  if (!token) {
+    res.status(401).json({ error: 'Spotify session expired.' });
+    return;
+  }
+  const id = typeof req.query.id === 'string' ? req.query.id.trim() : '';
+  const type = req.query.type === 'episode' ? 'episodes' : 'tracks';
+  if (!/^[A-Za-z0-9]{10,40}$/.test(id)) {
+    res.status(400).json({ error: 'Invalid Spotify item ID.' });
+    return;
+  }
+  try {
+    const resp = await fetch(`https://api.spotify.com/v1/me/${type}/contains?ids=${encodeURIComponent(id)}`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!resp.ok) {
+      res.json({ liked: false, supported: false });
+      return;
+    }
+    const arr = (await resp.json()) as boolean[];
+    res.json({ liked: Boolean(arr?.[0]), supported: true });
+  } catch {
+    res.json({ liked: false, supported: false });
+  }
+});
+
+app.post('/api/spotify/like', async (req: Request, res: Response) => {
+  const session = getSessionFromRequest(req);
+  if (!session) {
+    res.status(401).json({ error: 'Not connected to Spotify.' });
+    return;
+  }
+  const token = await getValidSpotifyToken(session, res);
+  if (!token) {
+    res.status(401).json({ error: 'Spotify session expired.' });
+    return;
+  }
+  const id = typeof req.body?.id === 'string' ? req.body.id.trim() : '';
+  const like = Boolean(req.body?.like);
+  const type = req.body?.type === 'episode' ? 'episodes' : 'tracks';
+  if (!/^[A-Za-z0-9]{10,40}$/.test(id)) {
+    res.status(400).json({ error: 'Invalid Spotify item ID.' });
+    return;
+  }
+  try {
+    const resp = await fetch(`https://api.spotify.com/v1/me/${type}?ids=${encodeURIComponent(id)}`, {
+      method: like ? 'PUT' : 'DELETE',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!resp.ok && resp.status !== 204) {
+      res.status(resp.status).json({
+        error:
+          resp.status === 403
+            ? 'Reconnect Spotify to grant library permission for liking tracks.'
+            : 'Could not update your Spotify library right now.',
+      });
+      return;
+    }
+    res.json({ ok: true, liked: like });
+  } catch {
+    res.status(502).json({ error: 'Failed to reach Spotify library API.' });
   }
 });
 
@@ -2216,6 +2420,7 @@ app.get('/api/spotify/search', async (req: Request, res: Response) => {
           id: string;
           name: string;
           uri: string;
+          explicit?: boolean;
           duration_ms?: number;
           preview_url?: string | null;
           external_urls?: { spotify?: string };
@@ -2228,20 +2433,23 @@ app.get('/api/spotify/search', async (req: Request, res: Response) => {
       };
     };
 
-    const tracks = (data.tracks?.items ?? []).map((item) => {
+    const tracks = (data.tracks?.items ?? []).slice(0, 20).map((item) => {
       const previewUrl = typeof item.preview_url === 'string' && item.preview_url.startsWith('https://p.scdn.co/')
         ? item.preview_url
         : null;
       return {
         id: `spotify-${item.id}`,
+        spotifyId: item.id,
         title: item.name || 'Untitled Track',
         artist: (item.artists ?? []).map((a) => a.name).filter(Boolean).join(', ') || 'Spotify',
         album: item.album?.name || '',
         durationSec: Math.max(1, Math.round((item.duration_ms ?? 180_000) / 1000)),
         artworkUrl: item.album?.images?.[1]?.url || item.album?.images?.[0]?.url || '',
         audioUrl: previewUrl ? `/api/audio-proxy?url=${encodeURIComponent(previewUrl)}` : undefined,
-        externalUrl: item.external_urls?.spotify || '',
+        externalUrl: item.external_urls?.spotify || 'https://open.spotify.com',
         spotifyUri: item.uri,
+        explicit: Boolean(item.explicit),
+        mediaType: 'track' as const,
         platform: 'spotify' as const,
       };
     });
@@ -2265,7 +2473,8 @@ app.get('/api/spotify/playlists', async (req: Request, res: Response) => {
   }
 
   try {
-    const resp = await fetch('https://api.spotify.com/v1/me/playlists?limit=30', {
+    // Spotify Design Guidelines: never display more than 20 items in a content set
+    const resp = await fetch('https://api.spotify.com/v1/me/playlists?limit=20', {
       headers: { Authorization: `Bearer ${token}` },
     });
     if (!resp.ok) {
@@ -2284,13 +2493,13 @@ app.get('/api/spotify/playlists', async (req: Request, res: Response) => {
       }>;
     };
     res.json({
-      playlists: (data.items ?? []).map((p) => ({
+      playlists: (data.items ?? []).slice(0, 20).map((p) => ({
         id: p.id,
         name: p.name || 'Untitled Playlist',
         trackCount: p.tracks?.total ?? 0,
         artworkUrl: p.images?.[0]?.url || '',
         owner: p.owner?.display_name || 'Spotify',
-        externalUrl: p.external_urls?.spotify || '',
+        externalUrl: p.external_urls?.spotify || 'https://open.spotify.com',
         uri: p.uri,
       })),
     });
@@ -2368,10 +2577,7 @@ app.post('/api/spotify/play-uri', async (req: Request, res: Response) => {
     });
     if (!resp.ok && resp.status !== 204) {
       res.status(resp.status).json({
-        error:
-          resp.status === 403
-            ? 'Spotify Premium is required to play full tracks via the Spotify Web Player.'
-            : 'Could not start Spotify playback.',
+        error: resp.status === 403 ? SPOTIFY_PREMIUM_UPGRADE_MSG : 'Could not start Spotify playback.',
       });
       return;
     }

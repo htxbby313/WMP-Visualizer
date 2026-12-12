@@ -67,9 +67,24 @@ export interface SpotifySdkConnectResult {
   error?: string;
 }
 
+export interface SpotifySdkStateUpdate {
+  paused: boolean;
+  positionMs: number;
+  durationMs: number;
+  restrictions: {
+    seeking: boolean;
+    skippingPrev: boolean;
+    skippingNext: boolean;
+    togglingShuffle: boolean;
+    togglingRepeat: boolean;
+    pausing: boolean;
+    resuming: boolean;
+  };
+}
+
 export async function connectSpotifyWebPlayer(
   getAccessToken: () => Promise<string | null>,
-  onStateChange?: (state: { paused: boolean; positionMs: number; durationMs: number }) => void,
+  onStateChange?: (state: SpotifySdkStateUpdate) => void,
 ): Promise<SpotifySdkConnectResult> {
   if (activePlayer && activeDeviceId) {
     return { ok: true, deviceId: activeDeviceId };
@@ -113,7 +128,11 @@ export async function connectSpotifyWebPlayer(
     });
 
     player.addListener('account_error', () => {
-      finish({ ok: false, error: 'Spotify Premium is required for full-length in-browser Spotify playback.' });
+      finish({
+        ok: false,
+        error:
+          'Spotify Premium lets you play any track, podcast episode or audiobook, ad-free and with better audio quality. Go to spotify.com/premium to try it for free.',
+      });
     });
 
     player.addListener('initialization_error', () => {
@@ -125,12 +144,36 @@ export async function connectSpotifyWebPlayer(
     });
 
     player.addListener('player_state_changed', (payload) => {
-      const state = payload as { paused?: boolean; position?: number; duration?: number } | null;
+      const state = payload as {
+        paused?: boolean;
+        position?: number;
+        duration?: number;
+        disallows?: {
+          seeking?: boolean;
+          skipping_prev?: boolean;
+          skipping_next?: boolean;
+          toggling_shuffle?: boolean;
+          toggling_repeat_context?: boolean;
+          toggling_repeat_track?: boolean;
+          pausing?: boolean;
+          resuming?: boolean;
+        };
+      } | null;
       if (state && typeof state.paused === 'boolean') {
+        const d = state.disallows ?? {};
         onStateChange?.({
           paused: state.paused,
           positionMs: state.position ?? 0,
           durationMs: state.duration ?? 0,
+          restrictions: {
+            seeking: Boolean(d.seeking),
+            skippingPrev: Boolean(d.skipping_prev),
+            skippingNext: Boolean(d.skipping_next),
+            togglingShuffle: Boolean(d.toggling_shuffle),
+            togglingRepeat: Boolean(d.toggling_repeat_context || d.toggling_repeat_track),
+            pausing: Boolean(d.pausing),
+            resuming: Boolean(d.resuming),
+          },
         });
       }
     });

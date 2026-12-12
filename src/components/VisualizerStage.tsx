@@ -9,6 +9,7 @@ import {
 } from '../lib/skins';
 import { RetroVisualizerRenderer } from '../lib/visualizers';
 import type { VisualizerColorId, VisualizerMode } from '../types/player';
+import { SpotifyActionLink, SpotifyFullLogo } from './SpotifyBrand';
 
 interface VisualizerStageProps {
   mode: VisualizerMode;
@@ -21,6 +22,8 @@ interface VisualizerStageProps {
   trackTitle: string;
   trackArtist: string;
   platformLabel: string;
+  isSpotifyTrack?: boolean;
+  spotifyExternalUrl?: string;
   isPlaying: boolean;
   sensitivity: number;
   autoCycle: boolean;
@@ -44,6 +47,8 @@ export function VisualizerStage({
   trackTitle,
   trackArtist,
   platformLabel,
+  isSpotifyTrack = false,
+  spotifyExternalUrl,
   isPlaying,
   sensitivity,
   autoCycle,
@@ -258,9 +263,27 @@ export function VisualizerStage({
           </div>
 
           <div className="relative flex items-center gap-2 min-w-0">
-            <span className="hidden xl:inline text-xs text-slate-400 truncate max-w-[260px] mr-1">
-              {trackTitle} · {trackArtist} · {platformLabel}
-            </span>
+            {isSpotifyTrack ? (
+              <div className="hidden md:flex items-center gap-2 mr-1 bg-black/80 border border-white/15 rounded-sm pr-3">
+                <a
+                  href={spotifyExternalUrl || 'https://open.spotify.com'}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  aria-label="Open on Spotify"
+                  className="shrink-0"
+                >
+                  <SpotifyFullLogo iconHeight={21} color="green" withExclusionZone />
+                </a>
+                <span className="hidden xl:inline text-xs text-slate-200 truncate max-w-[220px]" title={`${trackTitle} — ${trackArtist}`}>
+                  {trackTitle} &middot; {trackArtist}
+                </span>
+                <SpotifyActionLink href={spotifyExternalUrl} label="LISTEN ON SPOTIFY" />
+              </div>
+            ) : (
+              <span className="hidden xl:inline text-xs text-slate-400 truncate max-w-[260px] mr-1">
+                {trackTitle} &middot; {trackArtist} &middot; {platformLabel}
+              </span>
+            )}
 
             {/* In Fullscreen outside Discord mode (where the docked paint-tray drawer sits below), keep colors tucked behind a compact paint-tray button */}
             {isFullscreen && !discordScreenMode && (

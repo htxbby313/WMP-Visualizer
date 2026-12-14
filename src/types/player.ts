@@ -18,33 +18,10 @@ export type VisualizerMode =
   | 'aurora'
   | 'eclipse'
   | 'kaleidoscope'
-  | 'electric-nebula'
   | 'planet-earth'
   | 'fractal-spiral'
-  | 'liquid-chrome'
-  | 'optical-vortex'
   | 'escher-cubes'
-  | 'optical-beans'
-  | 'cafe-wall'
-  | 'optical-chess'
-  | 'optical-curves'
-  | 'kametanjo'
-  | 'optical-lines'
-  | 'escher-color'
-  | 'escher-weave'
-  | 'vitriol-mandala'
-  | 'prayer-wheel'
   | 'all-seeing-eye'
-  | 'neon-heart'
-  | 'bio-cells'
-  | 'cloud-drift'
-  | 'chroma-wash'
-  | 'reef-aquarium'
-  | 'moss-scales'
-  | 'ancient-ruins'
-  | 'mosaic-kite'
-  | 'iron-wrenches'
-  | 'retro-mask'
   | 'alchemy'
   | 'milkdrop-vortex'
   | 'starfield-tunnel'
@@ -80,7 +57,7 @@ export interface VisualizerColorSpec {
 
 export type SynthPresetId = 'y2k-trance' | 'jungle-97' | 'acid-303' | 'triphop-01';
 
-export type AudioInputKind = 'file-or-stream' | 'synth' | 'tab-capture' | 'mic-capture' | 'spotify-sync';
+export type AudioInputKind = 'file-or-stream' | 'synth' | 'tab-capture' | 'spotify-sync';
 
 export interface SpotifyPlaybackRestrictions {
   seeking?: boolean;

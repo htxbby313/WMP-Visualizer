@@ -8,8 +8,7 @@ import {
   type PlayerSkinConfig,
 } from '../lib/skins';
 import { RetroVisualizerRenderer } from '../lib/visualizers';
-import type { VisualizerColorId, VisualizerMode } from '../types/player';
-import { SpotifyActionLink, SpotifyFullLogo } from './SpotifyBrand';
+import type { AudioInputKind, VisualizerColorId, VisualizerMode } from '../types/player';
 
 interface VisualizerStageProps {
   mode: VisualizerMode;
@@ -22,16 +21,19 @@ interface VisualizerStageProps {
   trackTitle: string;
   trackArtist: string;
   platformLabel: string;
-  isSpotifyTrack?: boolean;
-  spotifyExternalUrl?: string;
+  inputKind: AudioInputKind;
+  isCapturing: boolean;
   isPlaying: boolean;
   sensitivity: number;
+  starTunnelSpeed?: number;
+  onStarTunnelSpeedChange?: (speed: number) => void;
   autoCycle: boolean;
   discordScreenMode?: boolean;
   isPip?: boolean;
   roomLabel?: string | null;
   participantCount?: number;
   onExitDiscordPreview?: () => void;
+  onStartTabCapture: () => void;
   onQuickStartDemo: () => void;
   children?: React.ReactNode;
 }
@@ -47,16 +49,19 @@ export function VisualizerStage({
   trackTitle,
   trackArtist,
   platformLabel,
-  isSpotifyTrack = false,
-  spotifyExternalUrl,
+  inputKind,
+  isCapturing,
   isPlaying,
   sensitivity,
+  starTunnelSpeed = 0.55,
+  onStarTunnelSpeedChange,
   autoCycle,
   discordScreenMode = false,
   isPip = false,
   roomLabel,
   participantCount = 0,
   onExitDiscordPreview,
+  onStartTabCapture,
   onQuickStartDemo,
   children,
 }: VisualizerStageProps) {
@@ -73,10 +78,12 @@ export function VisualizerStage({
   const modeRef = useRef(mode);
   const colorSpecRef = useRef(colorSpec);
   const sensRef = useRef(sensitivity);
+  const starTunnelSpeedRef = useRef(starTunnelSpeed);
 
   modeRef.current = mode;
   colorSpecRef.current = colorSpec;
   sensRef.current = sensitivity;
+  starTunnelSpeedRef.current = starTunnelSpeed;
 
   useEffect(() => {
     const onFsChange = () => {
@@ -115,19 +122,24 @@ export function VisualizerStage({
     let resizeRafId = 0;
     let frameCount = 0;
 
+    let logicalW = 320;
+    let logicalH = 260;
+
     const resize = () => {
       const parent = canvas.parentElement;
       if (!parent) return;
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
       const w = Math.max(320, Math.floor(parent.clientWidth));
       const h = Math.max(260, Math.floor(parent.clientHeight));
+      logicalW = w;
+      logicalH = h;
       const targetW = Math.floor(w * dpr);
       const targetH = Math.floor(h * dpr);
       if (canvas.width !== targetW || canvas.height !== targetH) {
         canvas.width = targetW;
         canvas.height = targetH;
-        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       }
+      ctx.setTransform(canvas.width / w, 0, 0, canvas.height / h, 0, 0);
     };
 
     const scheduleResize = () => {
@@ -143,28 +155,29 @@ export function VisualizerStage({
     resize();
 
     const loop = () => {
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      const w = canvas.width / dpr;
-      const h = canvas.height / dpr;
-      const frame = audioEngine.readFrame();
+      rafId = window.requestAnimationFrame(loop);
 
-      rendererRef.current?.render(
-        ctx,
-        w,
-        h,
-        modeRef.current,
-        frame,
-        colorSpecRef.current,
-        sensRef.current,
-        reducedMotion,
-      );
+      const frame = audioEngine.readFrame();
+      try {
+        rendererRef.current?.render(
+          ctx,
+          logicalW,
+          logicalH,
+          modeRef.current,
+          frame,
+          colorSpecRef.current,
+          sensRef.current,
+          reducedMotion,
+          starTunnelSpeedRef.current,
+        );
+      } catch {
+        // Keep animation loop alive even if a canvas call fails mid-resize
+      }
 
       frameCount += 1;
       if (frameCount % 15 === 0) {
         setLiveSignal(frame.isSignalActive);
       }
-
-      rafId = window.requestAnimationFrame(loop);
     };
 
     rafId = window.requestAnimationFrame(loop);
@@ -241,49 +254,58 @@ export function VisualizerStage({
         {/* Quiet Floating Preset Switcher & Fullscreen Toggle (auto-hidden in Discord PiP) */}
         {!isPip && (
         <div className="absolute inset-x-0 bottom-0 flex flex-wrap items-center justify-between gap-3 px-4 py-3 bg-gradient-to-t from-black/80 via-black/30 to-transparent">
-          <div className="flex items-center gap-1 text-xs text-slate-300">
-            <button
-              type="button"
-              onClick={() => stepPreset(-1)}
-              aria-label="Previous visualization"
-              title="Previous visualization"
-              className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-full text-slate-300 hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
-            >
-              <ChevronLeft className="w-4 h-4" />
-            </button>
-            <button
-              type="button"
-              onClick={() => stepPreset(1)}
-              aria-label="Next visualization"
-              title="Next visualization"
-              className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-full text-slate-300 hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
-            >
-              <ChevronRight className="w-4 h-4" />
-            </button>
+          <div className="flex items-center gap-2 text-xs text-slate-300">
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={() => stepPreset(-1)}
+                aria-label="Previous visualization"
+                title="Previous visualization"
+                className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-full text-slate-300 hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
+              >
+                <ChevronLeft className="w-4 h-4" />
+              </button>
+              <span className="px-1.5 text-xs font-medium text-slate-200 select-none">
+                {VISUALIZER_MODES[currentIdx]?.name ?? 'Water'}
+              </span>
+              <button
+                type="button"
+                onClick={() => stepPreset(1)}
+                aria-label="Next visualization"
+                title="Next visualization"
+                className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-full text-slate-300 hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
+              >
+                <ChevronRight className="w-4 h-4" />
+              </button>
+            </div>
+
+            {mode === 'starfield-tunnel' && onStarTunnelSpeedChange && (
+              <label
+                className="flex items-center gap-2 px-2.5 py-1 rounded-full bg-black/60 backdrop-blur-md border border-white/15 text-[11px] text-slate-200"
+                title="Adjust Star Tunnel flight speed"
+              >
+                <span className="text-slate-300 select-none">Speed</span>
+                <input
+                  type="range"
+                  min="0.2"
+                  max="1.5"
+                  step="0.05"
+                  value={starTunnelSpeed}
+                  onChange={(e) => onStarTunnelSpeedChange(Number(e.target.value))}
+                  aria-label="Star Tunnel speed"
+                  className="retro-slider w-20 sm:w-24"
+                />
+                <span className="tabular-nums text-slate-300 w-8 text-right select-none">
+                  {starTunnelSpeed.toFixed(2)}x
+                </span>
+              </label>
+            )}
           </div>
 
           <div className="relative flex items-center gap-2 min-w-0">
-            {isSpotifyTrack ? (
-              <div className="hidden md:flex items-center gap-2 mr-1 bg-black/80 border border-white/15 rounded-sm pr-3">
-                <a
-                  href={spotifyExternalUrl || 'https://open.spotify.com'}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  aria-label="Open on Spotify"
-                  className="shrink-0"
-                >
-                  <SpotifyFullLogo iconHeight={21} color="green" withExclusionZone />
-                </a>
-                <span className="hidden xl:inline text-xs text-slate-200 truncate max-w-[220px]" title={`${trackTitle} — ${trackArtist}`}>
-                  {trackTitle} &middot; {trackArtist}
-                </span>
-                <SpotifyActionLink href={spotifyExternalUrl} label="LISTEN ON SPOTIFY" />
-              </div>
-            ) : (
-              <span className="hidden xl:inline text-xs text-slate-400 truncate max-w-[260px] mr-1">
-                {trackTitle} &middot; {trackArtist} &middot; {platformLabel}
-              </span>
-            )}
+            <span className="hidden xl:inline text-xs text-slate-400 truncate max-w-[260px] mr-1">
+              {trackTitle} &middot; {trackArtist} &middot; {platformLabel}
+            </span>
 
             {/* In Fullscreen outside Discord mode (where the docked paint-tray drawer sits below), keep colors tucked behind a compact paint-tray button */}
             {isFullscreen && !discordScreenMode && (
@@ -368,8 +390,8 @@ export function VisualizerStage({
         </div>
         )}
 
-        {/* Calm minimal play invite only when idle and not in PiP */}
-        {!isPip && !isPlaying && !liveSignal && (
+        {/* Calm minimal play orb only when completely idle and not in PiP */}
+        {!isPip && !isPlaying && !isCapturing && !liveSignal && (
           <div className="absolute inset-0 flex flex-col items-center justify-center p-6 pointer-events-none">
             <button
               type="button"
@@ -379,9 +401,6 @@ export function VisualizerStage({
             >
               <Play className="w-7 h-7 fill-current ml-1" />
             </button>
-            <p className="mt-4 text-sm font-medium text-slate-200 tracking-wide">
-              Press Play or Capture Live Audio
-            </p>
           </div>
         )}
       </div>

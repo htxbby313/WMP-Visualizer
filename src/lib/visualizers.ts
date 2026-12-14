@@ -45,11 +45,34 @@ interface Ripple {
 }
 
 interface FluidStar {
+  x: number; // normalized sky coordinate (-1..1)
+  y: number;
+  z: number; // magnitude/depth tier (0 = faint background, 1 = bright hero star)
+  curve: number; // twinkle phase
+  hueOffset: number; // star color temperature & hue offset
+  size: number;
+  twinkleSpeed: number;
+  bandPos: number; // audio frequency band (0..1) this star responds to
+  tier: 0 | 1 | 2; // 0 = pinpoint dust, 1 = bright star, 2 = hero diamond-flare star
+}
+
+interface GalaxyTunnelStar {
   x: number;
   y: number;
   z: number;
-  curve: number;
+  size: number;
+  twinklePhase: number;
+  twinkleSpeed: number;
   hueOffset: number;
+  starTemp: number; // 0 = blue-white, 0.5 = crisp white, 1 = warm gold-white
+  isSparkle: boolean;
+}
+
+interface TunnelBeatWave {
+  z: number;
+  strength: number;
+  hue: number;
+  band: 'bass' | 'mid' | 'treble';
 }
 
 interface VortexParticle {
@@ -80,6 +103,30 @@ interface SparkParticle {
   drag: number;
   buoyancy: number;
   curl: number;
+}
+
+interface LavaBlob {
+  x: number; // normalized -1..1 inside lamp column
+  y: number; // normalized -1 (top) .. +1 (bottom)
+  vx: number;
+  vy: number;
+  r: number; // normalized radius
+  temp: number; // 0 (cool/sinking) .. 1 (hot/rising)
+  phase: number;
+  wobbleSpeed: number;
+  hueShift: number;
+}
+
+interface LavaBubble {
+  x: number; // normalized -1..1
+  y: number; // normalized -1..1
+  r: number; // pixel scale factor
+  vy: number;
+  swayPhase: number;
+  swayAmp: number;
+  swayFreq: number;
+  alpha: number;
+  hueShift: number;
 }
 
 /**
@@ -178,6 +225,20 @@ export class RetroVisualizerRenderer {
   private plasmaCanvas: HTMLCanvasElement;
   private plasmaCtx: CanvasRenderingContext2D | null;
   private plasmaImageData: ImageData | null = null;
+  private fireBands = new Float32Array(44);
+  private firePeaks = new Float32Array(44);
+  private fireWave = new Float32Array(96);
+  private fireEmbers: Array<{
+    x: number;
+    y: number;
+    vx: number;
+    vy: number;
+    life: number;
+    maxLife: number;
+    size: number;
+    seed: number;
+    heat: number;
+  }> = [];
   private earthCanvas: HTMLCanvasElement;
   private earthCtx: CanvasRenderingContext2D | null;
   private earthImageData: ImageData | null = null;
@@ -191,13 +252,17 @@ export class RetroVisualizerRenderer {
 
   private peaks: number[] = new Array(48).fill(0);
   private peakVel: number[] = new Array(48).fill(0);
+  private peakHold: number[] = new Array(48).fill(0);
   private smoothBars: number[] = new Array(48).fill(0);
   private orbs: AmbienceOrb[] = [];
   private ripples: Ripple[] = [];
   private stars: FluidStar[] = [];
-  private tunnelStars: FluidStar[] = [];
+  private tunnelStars: GalaxyTunnelStar[] = [];
+  private tunnelBeatWaves: TunnelBeatWave[] = [];
   private vortexParticles: VortexParticle[] = [];
   private sparks: SparkParticle[] = [];
+  private lavaBlobs: LavaBlob[] = [];
+  private lavaBubbles: LavaBubble[] = [];
 
   // Organic damped momentum & dynamic choreography state (classic WMP Alchemy / MilkDrop evolution)
   private flowTime = 0;
@@ -214,15 +279,34 @@ export class RetroVisualizerRenderer {
     palette: ['#38bdf8', '#818cf8', '#22d3ee', '#c084fc'],
   };
 
-  // Dual-speed audio envelopes: fast punch for hits + smooth inertia for organic flow
+  // Dual-speed audio envelopes + independent per-band transient detectors (Bass / Mids / Treble separated!)
   private smoothBass = 0;
   private smoothMid = 0;
   private smoothTreble = 0;
   private smoothBeat = 0;
   private beatPunch = 0;
   private snarePunch = 0;
+  private treblePunch = 0;
+  private prevRawBass = 0;
   private prevRawMid = 0;
+  private prevRawTreble = 0;
   private prevRawBeat = 0;
+
+  // Butterchurn / MilkDrop FPS-compensated relative audio attenuation (imm / longAvg & avg / longAvg)
+  private bcAvg = new Float32Array([0.2, 0.2, 0.2]);
+  private bcLongAvg = new Float32Array([0.2, 0.2, 0.2]);
+  private bcRel = new Float32Array([1, 1, 1]); // immediate / longAvg
+  private bcAtt = new Float32Array([1, 1, 1]); // avg / longAvg
+  private bcFrameCount = 0;
+  private lastFrameMs = 0;
+  private effectiveFPS = 60;
+  private beatCooldown = 0;
+  private snareCooldown = 0;
+  private trebleCooldown = 0;
+  private beatFlash = 0; // crisp per-beat visual transient (1 -> 0 rapidly so every beat is distinct)
+  private beatTriggeredThisFrame = false;
+  private snareTriggeredThisFrame = false;
+  private trebleTriggeredThisFrame = false;
   private zoomKick = 0;
 
   // Evolving Choreography Engine: morphs movement style, symmetry, and 3D tilt smoothly over time & drops
@@ -235,14 +319,48 @@ export class RetroVisualizerRenderer {
   private symmetrySmooth = 4;
   private symmetryTarget = 4;
 
-  // Elastic spring beat physics & radial shockwave cascade (smooth dynamic energy without glitches)
+  // Elastic spring beat physics & 3-band temporal FIFO delay lines (Bass -> Mids -> Echo -> Treble consecutively!)
   private breathPulse = 0;
   private breathVel = 0;
+  private bassHistory = new Float32Array(32);
+  private midHistory = new Float32Array(32);
+  private trebleHistory = new Float32Array(32);
+  private cascadeHead = 0;
   private ringCascade: [number, number, number, number] = [0, 0, 0, 0];
   private wavePhase = 0; // monotonically integrated wave travel phase (accelerates smoothly on beats)
   private orbitAngleA = 0; // bass/kick-driven smooth orbital accumulator
   private orbitAngleB = 0; // mid/snare-driven counter-orbital accumulator
   private earthSpin = 0; // smooth integrated Earth longitude spin
+
+  // Cosmic Eye animation state (smooth 3D gaze saccades + realistic blinking eyelids)
+  private eyeLookX = 0;
+  private eyeLookY = 0;
+  private eyeTargetX = 0;
+  private eyeTargetY = 0;
+  private eyeSaccadeTimer = 70;
+  private eyeBlink = 0; // 0 = wide open, 1 = fully closed
+  private eyeBlinkStage: 'open' | 'closing' | 'hold' | 'opening' = 'open';
+  private eyeBlinkTimer = 140;
+  private eyeDoubleBlink = false;
+
+  // Volumetric Firestorm advection state
+  private fireRise = 0;
+  private fireDraft = 0;
+
+  // Star Tunnel curving 3D flight path state & consecutive 3-band wave launcher queue
+  private tunnelTravel = 0;
+  private tunnelCurveX = 0.08;
+  private tunnelCurveY = -0.05;
+  private tunnelTargetX = 0.24;
+  private tunnelTargetY = -0.16;
+  private tunnelCurveVelX = 0;
+  private tunnelCurveVelY = 0;
+  private tunnelCurveTimer = 110;
+  private tunnelRoll = 0;
+  private tunnelSwayClock = 0;
+  private tunnelWaveImpact = 0;
+  private tunnelWaveQueue: Array<{ band: 'bass' | 'mid' | 'treble'; strength: number; hue: number }> = [];
+  private tunnelImpactHue = 200;
 
   private getHue(offset = 0): number {
     if (this.colorSpec.mode === 'cycle') {
@@ -258,12 +376,13 @@ export class RetroVisualizerRenderer {
     this.feedbackCtx = this.feedbackCanvas.getContext('2d');
 
     this.plasmaCanvas = document.createElement('canvas');
-    this.plasmaCanvas.width = 144;
-    this.plasmaCanvas.height = 84;
+    this.plasmaCanvas.width = 256;
+    this.plasmaCanvas.height = 160;
     this.plasmaCtx = this.plasmaCanvas.getContext('2d');
     if (this.plasmaCtx) {
-      this.plasmaImageData = this.plasmaCtx.createImageData(144, 84);
+      this.plasmaImageData = this.plasmaCtx.createImageData(256, 160);
     }
+
 
     // Precompute 3D sphere projection LUT for Planet Earth (zero trig per pixel per frame)
     const es = this.earthSize;
@@ -325,30 +444,113 @@ export class RetroVisualizerRenderer {
       });
     }
 
-    for (let i = 0; i < 160; i++) {
+    // 520 astronomical Night Sky stars across 3 magnitude tiers (Milky Way band + full celestial dome)
+    for (let i = 0; i < 520; i++) {
+      // Place ~42% of stars softly concentrated along a diagonal Milky Way band; rest across full sky
+      const inMilkyWay = i < 220;
+      let sx: number;
+      let sy: number;
+      if (inMilkyWay) {
+        const along = (Math.random() - 0.5) * 2.5;
+        // Gaussian-like spread across the diagonal band
+        const across = ((Math.random() + Math.random() + Math.random()) / 3 - 0.5) * 0.68;
+        const cosA = 0.866; // ~30 deg diagonal sky arc
+        const sinA = -0.5;
+        sx = along * cosA - across * sinA;
+        sy = along * sinA + across * cosA;
+      } else {
+        sx = (Math.random() - 0.5) * 2.4;
+        sy = (Math.random() - 0.5) * 2.4;
+      }
+
+      const tier: 0 | 1 | 2 = i >= 478 ? 2 : i >= 338 ? 1 : 0;
+      const size =
+        tier === 2
+          ? 2.1 + Math.random() * 1.6
+          : tier === 1
+            ? 1.15 + Math.random() * 1.1
+            : 0.45 + Math.random() * 0.85;
+
       this.stars.push({
-        x: (Math.random() - 0.5) * 2.2,
-        y: (Math.random() - 0.5) * 2.2,
-        z: Math.random() * 0.95 + 0.05,
-        curve: (Math.random() - 0.5) * 0.9,
-        hueOffset: Math.random() * 90 - 45,
+        x: sx,
+        y: sy,
+        z: tier === 2 ? 0.85 + Math.random() * 0.15 : tier === 1 ? 0.48 + Math.random() * 0.35 : 0.14 + Math.random() * 0.32,
+        curve: Math.random() * Math.PI * 2,
+        hueOffset: Math.random(), // 0..1 star temperature (blue-white -> pure white -> warm gold)
+        size,
+        twinkleSpeed: 0.7 + Math.random() * 2.6,
+        bandPos: tier === 2 ? Math.random() * 0.35 : tier === 1 ? 0.18 + Math.random() * 0.55 : 0.45 + Math.random() * 0.5,
+        tier,
       });
     }
 
-    for (let i = 0; i < 240; i++) {
+    for (let i = 0; i < 520; i++) {
       const ang = Math.random() * Math.PI * 2;
-      const rad = 0.24 + Math.random() * 1.08;
+      // 65% densely line the curving tunnel walls like glittering stardust; 35% sparkle in deep space around the tunnel
+      const onWall = i < 340;
+      const rad = onWall
+        ? 0.21 + (Math.random() - 0.5) * 0.13 + Math.random() * 0.15
+        : 0.34 + Math.pow(Math.random(), 0.7) * 1.44;
       this.tunnelStars.push({
         x: Math.cos(ang) * rad,
         y: Math.sin(ang) * rad,
         z: Math.random() * 0.96 + 0.04,
-        curve: (Math.random() - 0.5) * 1.2,
-        hueOffset: Math.random() * 120 - 60,
+        size: onWall ? 0.6 + Math.pow(Math.random(), 2.2) * 2.2 : 0.8 + Math.pow(Math.random(), 1.9) * 3.0,
+        twinklePhase: Math.random() * Math.PI * 2,
+        twinkleSpeed: 1.4 + Math.random() * 3.4,
+        hueOffset: Math.random() * 110 - 55,
+        starTemp: Math.random(),
+        isSparkle: onWall ? Math.random() < 0.32 : Math.random() < 0.54,
       });
     }
 
     for (let i = 0; i < 260; i++) {
       this.vortexParticles.push(this.spawnFlowParticle(true));
+    }
+
+    this.initLavaLamp();
+  }
+
+
+  private initLavaLamp(): void {
+    this.lavaBlobs = [];
+    const blobCount = 13;
+    for (let i = 0; i < blobCount; i++) {
+      const frac = i / (blobCount - 1);
+      // Evenly spread across the entire viewing window width & height
+      const x = -0.82 + frac * 1.64 + (Math.random() - 0.5) * 0.16;
+      const y = -0.68 + Math.random() * 1.42;
+      this.lavaBlobs.push({
+        x: Math.max(-0.88, Math.min(0.88, x)),
+        y,
+        vx: (Math.random() - 0.5) * 0.0008,
+        vy: (Math.random() - 0.5) * 0.001,
+        r:
+          i % 3 === 0
+            ? 0.21 + Math.random() * 0.055
+            : i % 3 === 1
+              ? 0.155 + Math.random() * 0.045
+              : 0.105 + Math.random() * 0.038,
+        temp: y > 0.05 ? 0.56 + Math.random() * 0.36 : 0.12 + Math.random() * 0.38,
+        phase: Math.random() * Math.PI * 2,
+        wobbleSpeed: 0.22 + Math.random() * 0.28,
+        hueShift: (Math.random() - 0.5) * 24,
+      });
+    }
+
+    this.lavaBubbles = [];
+    for (let i = 0; i < 28; i++) {
+      this.lavaBubbles.push({
+        x: (Math.random() - 0.5) * 1.9,
+        y: -0.96 + Math.random() * 1.92,
+        r: 2.2 + Math.random() * 7.2,
+        vy: 0.0008 + Math.random() * 0.0019,
+        swayPhase: Math.random() * Math.PI * 2,
+        swayAmp: 0.015 + Math.random() * 0.036,
+        swayFreq: 0.32 + Math.random() * 0.55,
+        alpha: 0.22 + Math.random() * 0.38,
+        hueShift: (Math.random() - 0.5) * 28,
+      });
     }
   }
 
@@ -489,13 +691,48 @@ export class RetroVisualizerRenderer {
     }
     this.peaks.fill(0);
     this.peakVel.fill(0);
+    this.peakHold.fill(0);
     this.smoothBars.fill(0);
     this.ripples = [];
     this.sparks = [];
+    this.fireBands.fill(0);
+    this.firePeaks.fill(0);
+    this.fireWave.fill(0);
+    this.fireEmbers = [];
     this.sceneAge = 0;
     this.breathPulse = 0;
     this.breathVel = 0;
+    this.bassHistory.fill(0);
+    this.midHistory.fill(0);
+    this.trebleHistory.fill(0);
+    this.cascadeHead = 0;
     this.ringCascade = [0, 0, 0, 0];
+    this.eyeLookX = 0;
+    this.eyeLookY = 0;
+    this.eyeTargetX = 0;
+    this.eyeTargetY = 0;
+    this.eyeSaccadeTimer = 60;
+    this.eyeBlink = 0;
+    this.eyeBlinkStage = 'open';
+    this.eyeBlinkTimer = 110;
+    this.eyeDoubleBlink = false;
+    this.tunnelBeatWaves = [];
+    this.tunnelWaveQueue = [];
+    this.tunnelCurveX = 0.08;
+    this.tunnelCurveY = -0.05;
+    this.tunnelTargetX = 0.24;
+    this.tunnelTargetY = -0.16;
+    this.tunnelCurveVelX = 0;
+    this.tunnelCurveVelY = 0;
+    this.tunnelCurveTimer = 110;
+    this.tunnelRoll = 0;
+    this.tunnelWaveImpact = 0;
+    this.beatFlash = 0;
+    this.beatCooldown = 0;
+    this.snareCooldown = 0;
+    this.trebleCooldown = 0;
+    this.treblePunch = 0;
+    this.initLavaLamp();
   }
 
   public render(
@@ -507,65 +744,182 @@ export class RetroVisualizerRenderer {
     colorSpec: VisualizerColorSpec,
     sensitivity: number,
     reducedMotion: boolean,
+    starTunnelSpeed = 0.55,
   ): void {
     const sens = Math.max(0.4, Math.min(2.2, sensitivity));
     this.colorSpec = colorSpec;
     const palette = colorSpec.palette;
 
-    const rawBass = Math.min(1.5, frame.bass * sens);
-    const rawMid = Math.min(1.5, frame.mid * sens);
-    const rawTreble = Math.min(1.5, frame.treble * sens);
+    // Measure actual frame rate so Butterchurn exponential smoothing & decay feel identical on 60Hz/120Hz/144Hz monitors
+    const nowMs = performance.now();
+    if (this.lastFrameMs > 0) {
+      const elapsedMs = nowMs - this.lastFrameMs;
+      if (elapsedMs > 4 && elapsedMs < 250) {
+        const instFps = Math.max(15, Math.min(144, 1000 / elapsedMs));
+        this.effectiveFPS = this.effectiveFPS * 0.85 + instFps * 0.15;
+      }
+    }
+    this.lastFrameMs = nowMs;
+    this.bcFrameCount += 1;
+
+    const adjustRate = (rate: number, baseFps: number): number => Math.pow(rate, baseFps / this.effectiveFPS);
+
+    // Butterchurn AudioLevels relative surge engine (bass_att / mid_att / treb_att):
+    // Keeps quiet tracks punchy and prevents loud tracks from flattening into a static ceiling.
+    const immBands = [frame.bass, frame.mid, frame.treble];
+    for (let i = 0; i < 3; i++) {
+      const imm = immBands[i];
+      const fastRate = adjustRate(imm > this.bcAvg[i] ? 0.2 : 0.5, 30.0);
+      this.bcAvg[i] = this.bcAvg[i] * fastRate + imm * (1 - fastRate);
+
+      const longRate = adjustRate(this.bcFrameCount < 50 ? 0.9 : 0.992, 30.0);
+      this.bcLongAvg[i] = this.bcLongAvg[i] * longRate + imm * (1 - longRate);
+
+      if (this.bcLongAvg[i] < 0.008) {
+        this.bcRel[i] = 1.0;
+        this.bcAtt[i] = 1.0;
+      } else {
+        this.bcRel[i] = Math.max(0.25, Math.min(2.6, imm / this.bcLongAvg[i]));
+        this.bcAtt[i] = Math.max(0.35, Math.min(2.2, this.bcAvg[i] / this.bcLongAvg[i]));
+      }
+    }
+
+    const bassRel = this.bcRel[0];
+    const midRel = this.bcRel[1];
+    const trebRel = this.bcRel[2];
+
+    // Modulate raw levels gently by Butterchurn's relative ratio when audio is present (silence stays truly still)
+    const relLift = (raw: number, rel: number): number =>
+      raw <= 0.015 ? raw : Math.min(1.55, raw * (0.68 + 0.34 * Math.max(0.45, Math.min(2.1, rel))));
+
+    const rawBass = relLift(Math.min(1.5, frame.bass * sens), bassRel);
+    const rawMid = relLift(Math.min(1.5, frame.mid * sens), midRel);
+    const rawTreble = relLift(Math.min(1.5, frame.treble * sens), trebRel);
     const rawBeat = Math.min(1.5, frame.beat * sens);
 
-    // Fast-attack / smooth-release envelopes so drums PUNCH instead of getting blurred out
+    // FPS-compensated fast-attack / smooth-release envelopes so drums PUNCH cleanly at any refresh rate
+    const bassAtk = adjustRate(0.45, 60);
+    const bassRelRate = adjustRate(0.87, 60);
     this.smoothBass =
       rawBass > this.smoothBass
-        ? this.smoothBass * 0.45 + rawBass * 0.55
-        : this.smoothBass * 0.87 + rawBass * 0.13;
+        ? this.smoothBass * bassAtk + rawBass * (1 - bassAtk)
+        : this.smoothBass * bassRelRate + rawBass * (1 - bassRelRate);
+
+    const midAtk = adjustRate(0.52, 60);
+    const midRelRate = adjustRate(0.88, 60);
     this.smoothMid =
       rawMid > this.smoothMid
-        ? this.smoothMid * 0.52 + rawMid * 0.48
-        : this.smoothMid * 0.88 + rawMid * 0.12;
+        ? this.smoothMid * midAtk + rawMid * (1 - midAtk)
+        : this.smoothMid * midRelRate + rawMid * (1 - midRelRate);
+
+    const trebAtk = adjustRate(0.48, 60);
+    const trebRelRate = adjustRate(0.86, 60);
     this.smoothTreble =
       rawTreble > this.smoothTreble
-        ? this.smoothTreble * 0.48 + rawTreble * 0.52
-        : this.smoothTreble * 0.86 + rawTreble * 0.14;
+        ? this.smoothTreble * trebAtk + rawTreble * (1 - trebAtk)
+        : this.smoothTreble * trebRelRate + rawTreble * (1 - trebRelRate);
+
+    const beatAtk = adjustRate(0.35, 60);
+    const beatRelRate = adjustRate(0.84, 60);
     this.smoothBeat =
       rawBeat > this.smoothBeat
-        ? this.smoothBeat * 0.35 + rawBeat * 0.65
-        : this.smoothBeat * 0.84 + rawBeat * 0.16;
+        ? this.smoothBeat * beatAtk + rawBeat * (1 - beatAtk)
+        : this.smoothBeat * beatRelRate + rawBeat * (1 - beatRelRate);
 
-    // Detect kick & snare transients responsively across both chill and high-energy tracks
+    // Crisp independent 3-band onset detectors fortified with Butterchurn relative surge ratios
     const beatJump = rawBeat - this.prevRawBeat;
+    const bassJump = rawBass - this.prevRawBass;
     const midJump = rawMid - this.prevRawMid;
+    const trebleJump = rawTreble - this.prevRawTreble;
     this.prevRawBeat = rawBeat;
+    this.prevRawBass = rawBass;
     this.prevRawMid = rawMid;
+    this.prevRawTreble = rawTreble;
 
-    if (beatJump > 0.11 && rawBeat > 0.28) {
-      this.beatPunch = Math.min(1.4, Math.max(this.beatPunch, rawBeat * 1.18 + beatJump * 0.9));
-      this.zoomKick = Math.min(1.15, this.zoomKick + 0.58);
+    const cooldownStep = Math.max(0.5, 60 / this.effectiveFPS);
+    this.beatCooldown = Math.max(0, this.beatCooldown - cooldownStep);
+    this.snareCooldown = Math.max(0, this.snareCooldown - cooldownStep);
+    this.trebleCooldown = Math.max(0, this.trebleCooldown - cooldownStep);
+    this.beatTriggeredThisFrame = false;
+    this.snareTriggeredThisFrame = false;
+    this.trebleTriggeredThisFrame = false;
+
+    // 1. BASS / KICK onset (absolute punch OR Butterchurn relative low-end surge)
+    const bassOnset =
+      this.beatCooldown <= 0 &&
+      ((bassJump > 0.068 && rawBass > 0.22) ||
+        (beatJump > 0.068 && rawBass > 0.26) ||
+        (bassRel > 1.32 && bassJump > 0.032 && rawBass > 0.16));
+
+    if (bassOnset) {
+      this.beatTriggeredThisFrame = true;
+      this.beatCooldown = 14;
+      this.beatFlash = 1.0;
+      this.beatPunch = Math.min(
+        1.45,
+        Math.max(this.beatPunch, rawBass * 1.12 + Math.max(beatJump, bassJump) * 1.15 + Math.max(0, bassRel - 1) * 0.25),
+      );
+      this.zoomKick = Math.min(1.2, this.zoomKick + 0.62);
     } else {
-      this.beatPunch *= 0.85;
-      this.zoomKick *= 0.83;
+      const decay84 = adjustRate(0.84, 60);
+      this.beatFlash *= decay84;
+      this.beatPunch *= adjustRate(0.85, 60);
+      this.zoomKick *= adjustRate(0.83, 60);
     }
 
-    if (midJump > 0.08 && rawMid > 0.24) {
-      this.snarePunch = Math.min(1.3, Math.max(this.snarePunch, rawMid * 0.98 + midJump * 1.65));
+    // 2. MIDS / VOCALS / SNARE onset (independent mid-range transient + relative surge)
+    if (
+      this.snareCooldown <= 0 &&
+      ((midJump > 0.064 && rawMid > 0.18) || (midRel > 1.28 && midJump > 0.028 && rawMid > 0.14))
+    ) {
+      this.snareTriggeredThisFrame = true;
+      this.snareCooldown = 12;
+      this.snarePunch = Math.min(
+        1.35,
+        Math.max(this.snarePunch, rawMid * 1.04 + midJump * 1.65 + Math.max(0, midRel - 1) * 0.22),
+      );
     } else {
-      this.snarePunch *= 0.85;
+      this.snarePunch *= adjustRate(0.84, 60);
     }
 
-    // Elastic spring beat oscillator: crisp expand -> gentle overshoot -> smooth settle
+    // 3. TREBLE / HI-HATS / AIRY SPARKLE onset (independent high-frequency transient + relative surge)
+    if (
+      this.trebleCooldown <= 0 &&
+      ((trebleJump > 0.052 && rawTreble > 0.13) || (trebRel > 1.26 && trebleJump > 0.024 && rawTreble > 0.1))
+    ) {
+      this.trebleTriggeredThisFrame = true;
+      this.trebleCooldown = 11;
+      this.treblePunch = Math.min(
+        1.35,
+        Math.max(this.treblePunch, rawTreble * 1.12 + trebleJump * 1.85 + Math.max(0, trebRel - 1) * 0.24),
+      );
+    } else {
+      this.treblePunch *= adjustRate(0.82, 60);
+    }
+
+    // Elastic spring bass oscillator: crisp expand -> gentle overshoot -> smooth settle
     const springTarget = reducedMotion ? this.smoothBass * 0.25 : this.smoothBass * 0.68 + this.beatPunch * 0.92;
     const springForce = (springTarget - this.breathPulse) * 0.25;
     this.breathVel = (this.breathVel + springForce) * 0.76;
     this.breathPulse = Math.max(-0.22, Math.min(1.65, this.breathPulse + this.breathVel));
 
-    // 4-tap radial shockwave delay line so beat energy ripples outward from focal -> ring 1 -> ring 2 -> ring 3
-    this.ringCascade[3] += (this.ringCascade[2] - this.ringCascade[3]) * 0.26;
-    this.ringCascade[2] += (this.ringCascade[1] - this.ringCascade[2]) * 0.31;
-    this.ringCascade[1] += (this.ringCascade[0] - this.ringCascade[1]) * 0.38;
-    this.ringCascade[0] += (this.breathPulse - this.ringCascade[0]) * 0.52;
+    // Separated 3-Band Consecutive FIFO Delay Lines:
+    // Tap 0 (0ms) = Bass core | Tap 1 (~115ms) = Mids (vocals/snare) | Tap 2 (~250ms) = Bass echo | Tap 3 (~380ms) = Treble highs!
+    const histLen = this.bassHistory.length;
+    this.cascadeHead = (this.cascadeHead + 1) % histLen;
+    this.bassHistory[this.cascadeHead] = this.breathPulse;
+    this.midHistory[this.cascadeHead] = this.smoothMid * 0.65 + this.snarePunch * 0.95;
+    this.trebleHistory[this.cascadeHead] = this.smoothTreble * 0.6 + this.treblePunch * 1.05;
+
+    const tap0Bass = this.bassHistory[this.cascadeHead];
+    const tap1Mid = this.midHistory[(this.cascadeHead - 7 + histLen) % histLen];
+    const tap2BassEcho = this.bassHistory[(this.cascadeHead - 15 + histLen) % histLen];
+    const tap3Treble = this.trebleHistory[(this.cascadeHead - 23 + histLen) % histLen];
+
+    this.ringCascade[0] += (tap0Bass - this.ringCascade[0]) * 0.5;
+    this.ringCascade[1] += (tap1Mid - this.ringCascade[1]) * 0.44;
+    this.ringCascade[2] += (tap2BassEcho - this.ringCascade[2]) * 0.4;
+    this.ringCascade[3] += (tap3Treble - this.ringCascade[3]) * 0.42;
 
     // Livelier Evolving Choreography Clock: fluidly shifts between 4 distinct movement personalities
     this.sceneAge += 1;
@@ -638,7 +992,7 @@ export class RetroVisualizerRenderer {
         this.renderMilkdropVortex(ctx, width, height, frame, sens, reducedMotion);
         break;
       case 'starfield-tunnel':
-        this.renderStarfieldTunnel(ctx, width, height, frame, sens, reducedMotion);
+        this.renderStarfieldTunnel(ctx, width, height, frame, sens, reducedMotion, starTunnelSpeed);
         break;
       case 'geiss-plasma':
         this.renderGeissPlasma(ctx, width, height, frame, sens, reducedMotion);
@@ -673,26 +1027,23 @@ export class RetroVisualizerRenderer {
       case 'kaleidoscope':
         this.renderKaleidoscope(ctx, width, height, frame, sens, reducedMotion);
         break;
-      case 'electric-nebula':
-        this.renderElectricNebula(ctx, width, height, frame, sens, reducedMotion);
-        break;
       case 'planet-earth':
         this.renderPlanetEarth(ctx, width, height, frame, sens, reducedMotion);
         break;
       case 'fractal-spiral':
         this.renderFractalSpiral(ctx, width, height, frame, sens, reducedMotion);
         break;
-      case 'liquid-chrome':
-        this.renderLiquidChrome(ctx, width, height, frame, sens, reducedMotion);
-        break;
-      case 'optical-vortex':
-        this.renderOpticalVortex(ctx, width, height, frame, sens, reducedMotion);
-        break;
       case 'escher-cubes':
         this.renderEscherCubes(ctx, width, height, frame, sens, reducedMotion);
         break;
+      case 'all-seeing-eye':
+        this.renderCosmicEye(ctx, width, height, frame, sens, reducedMotion);
+        break;
       case 'plenoptic':
         this.renderPlenoptic(ctx, width, height, frame, sens, reducedMotion);
+        break;
+      default:
+        this.renderAmbience(ctx, width, height, frame, sens, reducedMotion);
         break;
     }
   }
@@ -710,31 +1061,50 @@ export class RetroVisualizerRenderer {
     originX = w * 0.5,
     originY = h * 0.5,
     edgeFade = 0.34,
+    opticalBloom = false,
   ): void {
-    if (this.feedbackCanvas.width !== w || this.feedbackCanvas.height !== h) {
-      this.feedbackCanvas.width = w;
-      this.feedbackCanvas.height = h;
+    // Match crisp HiDPI resolution (capped at 1.5x for locked 60fps) instead of blurring feedback down to 1x
+    const srcDpr = Math.max(1, Math.min(1.5, ctx.canvas.width / Math.max(1, w)));
+    const fbW = Math.max(1, Math.round(w * srcDpr));
+    const fbH = Math.max(1, Math.round(h * srcDpr));
+    if (this.feedbackCanvas.width !== fbW || this.feedbackCanvas.height !== fbH) {
+      this.feedbackCanvas.width = fbW;
+      this.feedbackCanvas.height = fbH;
     }
     const fb = this.feedbackCtx;
     if (fb) {
-      fb.clearRect(0, 0, w, h);
-      fb.drawImage(ctx.canvas, 0, 0, w, h);
+      fb.clearRect(0, 0, fbW, fbH);
+      fb.drawImage(ctx.canvas, 0, 0, fbW, fbH);
     }
+
+    // FPS-compensated MilkDrop exponential decay so trails behave identically across 60Hz/120Hz/144Hz monitors
+    const fpsAdjustedAlpha = Math.pow(Math.max(0.05, Math.min(0.97, alpha)), 60 / this.effectiveFPS);
 
     ctx.save();
     ctx.fillStyle = '#000000';
     ctx.fillRect(0, 0, w, h);
     if (fb && !reducedMotion) {
-      ctx.globalAlpha = alpha;
+      ctx.globalAlpha = fpsAdjustedAlpha;
       ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
       ctx.translate(originX + driftX, originY + driftY);
       ctx.rotate(rot);
       ctx.scale(zoom, zoom);
       ctx.drawImage(this.feedbackCanvas, -originX, -originY, w, h);
+
+      // Butterchurn-inspired secondary additive optical bloom pass (ONLY for expressive non-classic modes!)
+      if (opticalBloom) {
+        const bloomAlpha = Math.min(0.24, 0.09 + Math.max(0, this.bcAtt[2] - 0.85) * 0.09 + this.beatPunch * 0.06);
+        const microZoom = 1.007 + this.zoomKick * 0.006;
+        ctx.globalCompositeOperation = 'lighter';
+        ctx.globalAlpha = bloomAlpha;
+        ctx.scale(microZoom, microZoom);
+        ctx.drawImage(this.feedbackCanvas, -originX, -originY, w, h);
+      }
     }
     ctx.restore();
 
-    // Gently dissolve outer feedback trails beyond the focal so the background stays an understated whisper
+    // Gently dissolve outer feedback trails beyond the focal so the canvas stays deep velvety black
     if (edgeFade > 0) {
       const minDim = Math.min(w, h);
       const maxDim = Math.max(w, h);
@@ -784,7 +1154,7 @@ export class RetroVisualizerRenderer {
       (0.012 + this.smoothMid * 0.018 + this.beatPunch * 0.018) *
       (0.35 + 0.65 * Math.sin(this.flowTime * 0.45));
 
-    this.applyLiquidFeedback(ctx, w, h, baseZoom, rot, 0, 0, 0.77, reducedMotion, cx, cy, 0.46);
+    this.applyLiquidFeedback(ctx, w, h, baseZoom, rot, 0, 0, 0.78, reducedMotion, cx, cy, 0.46, true);
 
     ctx.save();
     ctx.globalCompositeOperation = 'lighter';
@@ -896,7 +1266,7 @@ export class RetroVisualizerRenderer {
       this.spinDir *
       (0.016 + this.smoothMid * 0.02 + this.beatPunch * 0.018) *
       (0.5 + 0.5 * Math.cos(this.flowTime * 0.45));
-    this.applyLiquidFeedback(ctx, w, h, zoom, swirl, 0, 0, 0.75, reducedMotion, cx, cy, 0.48);
+    this.applyLiquidFeedback(ctx, w, h, zoom, swirl, 0, 0, 0.77, reducedMotion, cx, cy, 0.46, true);
 
     ctx.save();
     ctx.globalCompositeOperation = 'lighter';
@@ -998,8 +1368,9 @@ export class RetroVisualizerRenderer {
   }
 
   /**
-   * MilkDrop: Starfield Tunnel (Smooth Centered Wormhole & Shallow-Wave Conduit Rings)
-   * Evenly spaced concentric tunnel rings with gentle shallow waves flowing cleanly from center.
+   * Star Tunnel (Curving 3D Galaxy Flight with Sweeping Turns/Dips/Dives, Sparkling Stars & Beat Shockwaves)
+   * The only visualizer whose vanishing focal point sways organically through 3D curves, turns, dips, and dives,
+   * paired with twinkling galaxy starlight (no harsh lines) and crisp beat-by-beat shockwaves racing down the tunnel.
    */
   private renderStarfieldTunnel(
     ctx: CanvasRenderingContext2D,
@@ -1008,112 +1379,476 @@ export class RetroVisualizerRenderer {
     frame: AudioFrame,
     sens: number,
     reducedMotion: boolean,
+    tunnelSpeed = 0.55,
   ): void {
-    ctx.fillStyle = `rgba(0, 1, 6, ${0.28 - Math.min(0.05, this.beatPunch * 0.04)})`;
+    // Pure pitch-black cosmic void (no hazy background wash) so stars & neon tunnel rings are razor-crisp
+    ctx.fillStyle = '#000000';
     ctx.fillRect(0, 0, w, h);
 
     const cx = w * 0.5;
     const cy = h * 0.5;
     const minDim = Math.min(w, h);
-    const fov = minDim * (0.56 + Math.max(0, this.breathPulse) * 0.09);
-    const speed = reducedMotion
-      ? 0.003
-      : 0.012 + this.smoothBass * 0.036 + Math.max(0, this.breathPulse) * 0.026;
+    const speedScale = Math.max(0.18, Math.min(1.6, tunnelSpeed));
+    const dt = reducedMotion ? 0.35 : 1.0;
 
-    const lobeCount = Math.max(3, Math.min(5, Math.round(this.symmetrySmooth)));
-    const wTilt = this.morphWeights[1] + this.morphWeights[3] * 0.6;
+    const bass = Math.min(1.5, this.smoothBass * sens);
+    const mid = Math.min(1.5, this.smoothMid * sens);
+    const treble = Math.min(1.5, this.smoothTreble * sens);
+    const flash = this.beatFlash;
+    const kick = this.beatPunch;
+    const snare = this.snarePunch;
+
+    // 1. Evolving 3D Flight Path Engine: graceful sweeping turns, climbs, and dives
+    const flightRate = dt * (0.45 + speedScale * 0.55);
+    this.tunnelSwayClock += flightRate * (0.011 + mid * 0.008);
+    this.tunnelCurveTimer -= flightRate;
+
+    if (this.tunnelCurveTimer <= 0) {
+      const angle = Math.random() * Math.PI * 2;
+      const intensity = 0.22 + Math.random() * 0.34;
+      this.tunnelTargetX = Math.cos(angle) * intensity;
+      this.tunnelTargetY = Math.sin(angle) * intensity * 0.78;
+      this.tunnelCurveTimer = 105 + Math.random() * 145;
+    }
+
+    const steerStiff = 0.0022 * flightRate;
+    const steerDamp = Math.pow(0.945, flightRate);
+    this.tunnelCurveVelX = (this.tunnelCurveVelX + (this.tunnelTargetX - this.tunnelCurveX) * steerStiff) * steerDamp;
+    this.tunnelCurveVelY = (this.tunnelCurveVelY + (this.tunnelTargetY - this.tunnelCurveY) * steerStiff) * steerDamp;
+    this.tunnelCurveX = Math.max(-0.56, Math.min(0.56, this.tunnelCurveX + this.tunnelCurveVelX));
+    this.tunnelCurveY = Math.max(-0.46, Math.min(0.46, this.tunnelCurveY + this.tunnelCurveVelY));
+
+    const weaveX = Math.sin(this.tunnelSwayClock * 0.9) * 0.085 + Math.cos(this.tunnelSwayClock * 0.43) * 0.045;
+    const weaveY = Math.cos(this.tunnelSwayClock * 0.76) * 0.07 + Math.sin(this.tunnelSwayClock * 0.37) * 0.04;
+    const totalBendX = reducedMotion ? 0 : this.tunnelCurveX + weaveX;
+    const totalBendY = reducedMotion ? 0 : this.tunnelCurveY + weaveY;
+
+    const targetRoll = -totalBendX * 0.32 - this.tunnelCurveVelX * 12;
+    this.tunnelRoll += (targetRoll - this.tunnelRoll) * 0.055;
+
+    const tunnelOffsetAt = (z: number): Point2D => {
+      const bendPow = Math.pow(z, 1.6);
+      const sCurve = Math.sin(z * Math.PI) * 0.2;
+      return {
+        x: cx + (totalBendX * bendPow + weaveX * sCurve) * (w * 0.42),
+        y: cy + (totalBendY * bendPow + weaveY * sCurve) * (h * 0.38),
+      };
+    };
+
+    // 2. Speed-controlled forward flight cadence & Consecutive 3-Band Wave Launcher (Bass -> Mids -> Treble)
+    const ringForwardStep = reducedMotion
+      ? 0.004 * speedScale
+      : (0.0088 + bass * 0.0052) * speedScale;
+    this.tunnelTravel = (this.tunnelTravel + ringForwardStep) % 1;
+
+    const enqueueBandWave = (band: 'bass' | 'mid' | 'treble', strength: number, hueOffset: number) => {
+      const existing = this.tunnelWaveQueue.find((item) => item.band === band);
+      if (existing) {
+        existing.strength = Math.max(existing.strength, strength);
+        return;
+      }
+      if (this.tunnelWaveQueue.length < 4) {
+        this.tunnelWaveQueue.push({ band, strength, hue: this.getHue(hueOffset) });
+      }
+    };
+
+    if (this.beatTriggeredThisFrame) {
+      enqueueBandWave('bass', Math.min(1.45, 0.88 + kick * 0.52), 0);
+    }
+    if (this.snareTriggeredThisFrame) {
+      enqueueBandWave('mid', Math.min(1.3, 0.72 + snare * 0.52), 85);
+    }
+    if (this.trebleTriggeredThisFrame) {
+      enqueueBandWave('treble', Math.min(1.25, 0.65 + this.treblePunch * 0.55), 175);
+    }
+
+    const newestWaveZ =
+      this.tunnelBeatWaves.length > 0 ? this.tunnelBeatWaves[this.tunnelBeatWaves.length - 1].z : 0;
+    const minWaveSpacingZ = 0.2;
+
+    if (
+      this.tunnelWaveQueue.length > 0 &&
+      (this.tunnelBeatWaves.length === 0 || 0.97 - newestWaveZ >= minWaveSpacingZ)
+    ) {
+      const nextWave = this.tunnelWaveQueue.shift()!;
+      if (this.tunnelBeatWaves.length >= 7) {
+        this.tunnelBeatWaves.shift();
+      }
+      this.tunnelBeatWaves.push({
+        z: 0.97,
+        strength: nextWave.strength,
+        hue: nextWave.hue,
+        band: nextWave.band,
+      });
+    }
+
+    const waveForwardSpeed = (0.0138 + bass * 0.0048) * Math.max(0.45, speedScale * 0.9) * dt;
+    this.tunnelWaveImpact *= Math.pow(0.84, dt);
+    for (let i = this.tunnelBeatWaves.length - 1; i >= 0; i--) {
+      const bw = this.tunnelBeatWaves[i];
+      const prevZ = bw.z;
+      bw.z -= waveForwardSpeed * (0.55 + (1 - bw.z) * 0.92);
+
+      if (prevZ > 0.085 && bw.z <= 0.085) {
+        const bandImpactScale = bw.band === 'bass' ? 1.0 : bw.band === 'mid' ? 0.52 : 0.28;
+        this.tunnelWaveImpact = Math.min(
+          1.22,
+          Math.max(this.tunnelWaveImpact, (0.68 + bw.strength * 0.4) * bandImpactScale),
+        );
+        this.tunnelImpactHue = bw.hue;
+      }
+
+      if (bw.z <= 0.012) {
+        this.tunnelBeatWaves.splice(i, 1);
+      }
+    }
+
+    const fov = minDim * (0.6 + this.tunnelWaveImpact * 0.12 + Math.max(0, this.ringCascade[2]) * 0.02);
+    const vanishPt = tunnelOffsetAt(1.0);
 
     ctx.save();
     ctx.globalCompositeOperation = 'lighter';
     ctx.lineCap = 'round';
 
-    // 10 evenly spaced concentric tunnel rings with traveling Z-wave shockwave & dynamic warp speed
-    const ringCount = 10;
-    const ringPoints = 40;
-    const tunnelScroll = (this.wavePhase * 0.22) % 1;
-    for (let r = ringCount - 1; r >= 0; r--) {
-      const z = ((r / ringCount - tunnelScroll) + 1) % 1;
-      const depth = Math.max(0.055, z);
-      const cascadeTap = this.ringCascade[Math.min(3, Math.floor((1 - depth) * 4))];
-      const radius = (0.24 / depth) * fov * (0.46 + cascadeTap * 0.085);
-      if (radius > Math.max(w, h) * 1.2) continue;
+    // Helper: crisp tapered diamond 4-point (+ optional 8-point) starburst flare matching the reference stars
+    const drawDiamondStar = (
+      sx: number,
+      sy: number,
+      spikeLen: number,
+      coreRad: number,
+      hue: number,
+      sat: number,
+      alpha: number,
+      eightPoint: boolean,
+    ) => {
+      const thin = Math.max(0.5, coreRad * 0.44);
+      // Vivid colored starlight cross
+      ctx.fillStyle = `hsla(${hue}, ${sat}%, 80%, ${Math.min(0.92, alpha * 0.78)})`;
+      ctx.beginPath();
+      ctx.moveTo(sx, sy - spikeLen);
+      ctx.lineTo(sx + thin, sy - thin);
+      ctx.lineTo(sx + spikeLen, sy);
+      ctx.lineTo(sx + thin, sy + thin);
+      ctx.lineTo(sx, sy + spikeLen);
+      ctx.lineTo(sx - thin, sy + thin);
+      ctx.lineTo(sx - spikeLen, sy);
+      ctx.lineTo(sx - thin, sy - thin);
+      ctx.closePath();
+      ctx.fill();
 
-      const band = sampleSmoothBand(frame.freqData, (1 - depth) * 0.75, sens, 120);
-      const hue = this.getHue(depth * 175 + this.sceneStage * 24);
-      const outerFade = Math.max(0.08, 1 - Math.max(0, radius - minDim * 0.28) / (minDim * 0.55));
-      const alpha = Math.min(0.86, (1 - depth) * outerFade * (0.82 + this.beatPunch * 0.24));
+      // White-hot diamond center flare
+      const innerLen = spikeLen * 0.66;
+      const innerThin = thin * 0.58;
+      ctx.fillStyle = `rgba(255, 255, 255, ${Math.min(0.99, alpha * 0.98)})`;
+      ctx.beginPath();
+      ctx.moveTo(sx, sy - innerLen);
+      ctx.lineTo(sx + innerThin, sy - innerThin);
+      ctx.lineTo(sx + innerLen, sy);
+      ctx.lineTo(sx + innerThin, sy + innerThin);
+      ctx.lineTo(sx, sy + innerLen);
+      ctx.lineTo(sx - innerThin, sy + innerThin);
+      ctx.lineTo(sx - innerLen, sy);
+      ctx.lineTo(sx - innerThin, sy - innerThin);
+      ctx.closePath();
+      ctx.fill();
 
-      const tiltX = 1 - wTilt * 0.2 * (0.5 + 0.5 * Math.sin(this.scenePhase * 0.8 + depth * 2.2));
-      const tiltY = 1 - wTilt * 0.18 * (0.5 + 0.5 * Math.cos(this.scenePhase * 0.72 + depth * 2.0));
-      const ringRot = this.orbitAngleA * 0.5 + depth * 1.25;
-      const cosR = Math.cos(ringRot);
-      const sinR = Math.sin(ringRot);
-
-      const pts: Point2D[] = [];
-      for (let s = 0; s < ringPoints; s++) {
-        const frac = s / ringPoints;
-        const ang = frac * Math.PI * 2;
-        const shallowWave =
-          Math.sin(ang * lobeCount + this.wavePhase * 1.05 + depth * 3.0) * radius * (0.048 + band * 0.065) +
-          Math.cos(ang * 2 - this.orbitAngleB * 0.9) * radius * 0.025;
-        const pr = radius + shallowWave;
-        const lx = Math.cos(ang) * pr * tiltX;
-        const ly = Math.sin(ang) * pr * tiltY;
-        pts.push({ x: cx + lx * cosR - ly * sinR, y: cy + lx * sinR + ly * cosR });
+      // Secondary 45-degree diagonal glints on bright hero stars
+      if (eightPoint) {
+        const diag = spikeLen * 0.46;
+        ctx.strokeStyle = `hsla(${hue}, ${Math.max(18, sat - 20)}%, 95%, ${alpha * 0.62})`;
+        ctx.lineWidth = Math.max(0.6, thin * 0.65);
+        ctx.beginPath();
+        ctx.moveTo(sx - diag, sy - diag);
+        ctx.lineTo(sx + diag, sy + diag);
+        ctx.moveTo(sx + diag, sy - diag);
+        ctx.lineTo(sx - diag, sy + diag);
+        ctx.stroke();
       }
+    };
 
-      traceSmoothSpline(ctx, pts, true);
-      ctx.strokeStyle = `hsla(${hue}, 96%, 60%, ${alpha * 0.28})`;
-      ctx.lineWidth = Math.max(2.5, (1 - depth) * (9 + Math.max(0, this.breathPulse) * 5));
-      ctx.stroke();
-
-      traceSmoothSpline(ctx, pts, true);
-      ctx.strokeStyle = `hsla(${(hue + 20) % 360}, 98%, 80%, ${alpha})`;
-      ctx.lineWidth = Math.max(1.0, (1 - depth) * (2.2 + this.smoothBass * 1.6));
-      ctx.stroke();
+    // 3. Dense Pinpoint Star Cluster & Brilliant Diamond Core right inside the distant tunnel vanishing throat
+    const coreR = minDim * (0.14 + bass * 0.02 + flash * 0.015);
+    for (let gIdx = 0; gIdx < 68; gIdx++) {
+      const seedA = gIdx * 2.3999632; // golden angle
+      const distNorm = Math.pow((gIdx + 0.5) / 68, 0.72);
+      const gx = vanishPt.x + Math.cos(seedA + this.tunnelRoll * 0.4) * coreR * 0.85 * distNorm;
+      const gy = vanishPt.y + Math.sin(seedA + this.tunnelRoll * 0.4) * coreR * 0.58 * distNorm;
+      const tw = 0.5 + 0.5 * Math.sin(this.flowTime * (2.2 + (gIdx % 5) * 0.6) + gIdx * 1.7);
+      const r = (0.55 + (1 - distNorm) * 1.25) * (0.88 + treble * 0.22);
+      const al = (0.34 + (1 - distNorm) * 0.54) * (0.58 + tw * 0.42);
+      ctx.fillStyle =
+        gIdx % 7 === 0
+          ? `rgba(255, 224, 170, ${al})`
+          : gIdx % 3 === 0
+            ? `rgba(170, 225, 255, ${al})`
+            : `rgba(245, 250, 255, ${al})`;
+      ctx.beginPath();
+      ctx.arc(gx, gy, r, 0, Math.PI * 2);
+      ctx.fill();
     }
 
-    // Whisper-subtle background star streaks beyond the tunnel focal
-    for (const s of this.tunnelStars) {
-      const prevZ = s.z;
-      s.z -= speed;
-      if (s.z <= 0.035) {
+    const coreStarR = minDim * (0.013 + flash * 0.011 + treble * 0.005);
+    const coreGlow = ctx.createRadialGradient(vanishPt.x, vanishPt.y, 0, vanishPt.x, vanishPt.y, coreStarR * 3.4);
+    coreGlow.addColorStop(0, `rgba(255, 255, 255, ${0.9 + flash * 0.1})`);
+    coreGlow.addColorStop(0.32, `hsla(${this.getHue(18)}, 95%, 80%, ${0.38 + flash * 0.25})`);
+    coreGlow.addColorStop(1, 'rgba(0, 0, 0, 0)');
+    ctx.fillStyle = coreGlow;
+    ctx.beginPath();
+    ctx.arc(vanishPt.x, vanishPt.y, coreStarR * 3.4, 0, Math.PI * 2);
+    ctx.fill();
+    drawDiamondStar(vanishPt.x, vanishPt.y, coreStarR * 2.8, coreStarR * 0.8, 208, 88, 0.94, true);
+
+    // 4. 520 Sparkling Galaxy Tunnel & Deep-Space Diamond Stars (TREBLE waves ignite their glints layer-by-layer!)
+    const starStep = reducedMotion
+      ? 0.0026 * speedScale
+      : (0.0068 + bass * 0.0038) * speedScale;
+    const cosRoll = Math.cos(this.tunnelRoll);
+    const sinRoll = Math.sin(this.tunnelRoll);
+
+    for (let i = 0; i < this.tunnelStars.length; i++) {
+      const s = this.tunnelStars[i];
+      s.z -= starStep * (0.62 + (1 - s.z) * 0.88);
+      if (s.z <= 0.032) {
         const ang = Math.random() * Math.PI * 2;
-        const rad = 0.26 + Math.random() * 1.05;
+        const onWall = i < 340;
+        const rad = onWall
+          ? 0.21 + (Math.random() - 0.5) * 0.13 + Math.random() * 0.15
+          : 0.34 + Math.pow(Math.random(), 0.7) * 1.44;
         s.x = Math.cos(ang) * rad;
         s.y = Math.sin(ang) * rad;
-        s.z = 1.0;
+        s.z = 0.95 + Math.random() * 0.05;
+        s.twinklePhase = Math.random() * Math.PI * 2;
         continue;
       }
 
-      const bend = (1 - s.z) * 0.24 * s.curve;
-      const cosB = Math.cos(bend);
-      const sinB = Math.sin(bend);
-      const rx = s.x * cosB - s.y * sinB;
-      const ry = s.x * sinB + s.y * cosB;
+      const depth = s.z;
+      const proximity = 1 - depth;
+      const center = tunnelOffsetAt(depth);
 
-      const sx = cx + (rx / s.z) * fov * 0.56;
-      const sy = cy + (ry / s.z) * fov * 0.56;
-      const px = cx + (s.x / prevZ) * fov * 0.56;
-      const py = cy + (s.y / prevZ) * fov * 0.56;
+      const rx = s.x * cosRoll - s.y * sinRoll;
+      const ry = s.x * sinRoll + s.y * cosRoll;
 
-      const distFade = Math.max(0.08, 1 - Math.hypot(sx - cx, sy - cy) / (Math.max(w, h) * 0.54));
-      const alpha = Math.min(0.42, (1 - s.z) * 0.55) * distFade;
-      const hue = this.getHue(s.hueOffset + (1 - s.z) * 55);
-      ctx.strokeStyle = `hsla(${hue}, 95%, 80%, ${alpha})`;
-      ctx.lineWidth = Math.max(0.9, (1 - s.z) * (1.8 + this.smoothTreble * 1.1));
+      const sx = center.x + (rx / depth) * fov * 0.54;
+      const sy = center.y + (ry / depth) * fov * 0.54;
+      if (sx < -45 || sx > w + 45 || sy < -45 || sy > h + 45) continue;
+
+      let trebleWaveBoost = 0;
+      let midWaveGlow = 0;
+      for (let b = 0; b < this.tunnelBeatWaves.length; b++) {
+        const bw = this.tunnelBeatWaves[b];
+        const dz = Math.abs(depth - bw.z);
+        if (dz < 0.095) {
+          const k = 1 - dz / 0.095;
+          const hit = k * k * bw.strength;
+          if (bw.band === 'treble') {
+            trebleWaveBoost = Math.max(trebleWaveBoost, hit);
+          } else if (bw.band === 'mid') {
+            midWaveGlow = Math.max(midWaveGlow, hit * 0.42);
+          }
+        }
+      }
+
+      const twinkle =
+        0.6 +
+        0.34 * Math.sin(this.flowTime * s.twinkleSpeed + s.twinklePhase) +
+        trebleWaveBoost * 1.25 +
+        midWaveGlow * 0.35;
+      const alpha = Math.min(0.99, Math.pow(proximity, 0.6) * (0.34 + twinkle * 0.52));
+      const starR = Math.max(0.65, s.size * (0.26 + proximity * 1.18) * (1 + trebleWaveBoost * 0.65 + midWaveGlow * 0.2));
+
+      // Crisp natural star colors from star-tunnel.jpeg: electric sapphire, ice-white/cyan, soft violet, & champagne gold
+      const starHue =
+        s.starTemp < 0.44
+          ? 212
+          : s.starTemp < 0.68
+            ? 196
+            : s.starTemp < 0.82
+              ? 288
+              : 38;
+      const starSat = s.starTemp < 0.44 ? 92 : s.starTemp < 0.68 ? 82 : s.starTemp < 0.82 ? 78 : 86;
+      const starLight = Math.min(99, 80 + proximity * 14 + trebleWaveBoost * 12);
+
+      // Subtle outer-edge radial warp streak for close hero stars whipping past the corners
+      if (proximity > 0.62 && s.size > 1.75 && i % 5 === 0) {
+        const prevDepth = Math.min(0.99, depth + starStep * 3.8);
+        const prevCenter = tunnelOffsetAt(prevDepth);
+        const px = prevCenter.x + (rx / prevDepth) * fov * 0.54;
+        const py = prevCenter.y + (ry / prevDepth) * fov * 0.54;
+        const streakGrad = ctx.createLinearGradient(px, py, sx, sy);
+        streakGrad.addColorStop(0, 'rgba(0, 0, 0, 0)');
+        streakGrad.addColorStop(1, `hsla(${starHue}, ${starSat}%, 84%, ${alpha * 0.36})`);
+        ctx.strokeStyle = streakGrad;
+        ctx.lineWidth = Math.max(0.75, starR * 0.48);
+        ctx.beginPath();
+        ctx.moveTo(px, py);
+        ctx.lineTo(sx, sy);
+        ctx.stroke();
+      }
+
+      if (starR > 1.05) {
+        const haloR = starR * (2.8 + trebleWaveBoost * 2.2 + midWaveGlow * 0.7);
+        const halo = ctx.createRadialGradient(sx, sy, 0, sx, sy, haloR);
+        halo.addColorStop(0, `hsla(${starHue}, ${starSat}%, ${starLight}%, ${Math.min(0.86, alpha * 0.72)})`);
+        halo.addColorStop(0.42, `hsla(${starHue}, ${starSat}%, 64%, ${alpha * 0.24})`);
+        halo.addColorStop(1, 'rgba(0, 0, 0, 0)');
+        ctx.fillStyle = halo;
+        ctx.beginPath();
+        ctx.arc(sx, sy, haloR, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      ctx.fillStyle = `hsla(${starHue}, ${Math.max(10, starSat - 48)}%, ${Math.min(100, starLight + 14)}%, ${alpha})`;
       ctx.beginPath();
-      ctx.moveTo(px, py);
-      ctx.lineTo(sx, sy);
+      ctx.arc(sx, sy, starR, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Brilliant tapered 4-point & 8-point diamond starbursts like star-tunnel.jpeg
+      if (s.isSparkle && proximity > 0.18 && (twinkle > 0.76 || trebleWaveBoost > 0.1)) {
+        const spikeLen = starR * (3.6 + twinkle * 1.65 + trebleWaveBoost * 4.0);
+        drawDiamondStar(sx, sy, spikeLen, starR, starHue, starSat, alpha, starR > 1.65);
+      }
+    }
+
+    // 5. 24 Perspective-Packed Curving 3D Tunnel Neon Rings (using dynamic cycling/theme colors!)
+    // BASS waves expand each ring | MID waves sculpt subtle harmonic ripples | TREBLE waves ignite the white-hot core!
+    const ringCount = 24;
+    const maxDrawR = Math.hypot(w, h) * 0.76;
+
+    for (let r = ringCount - 1; r >= 0; r--) {
+      const zLin = ((r / ringCount - this.tunnelTravel) + 1) % 1;
+      const depth = 0.038 + Math.pow(zLin, 1.48) * 0.962;
+      const proximity = 1 - depth;
+      const center = tunnelOffsetAt(depth);
+
+      let bassHit = 0;
+      let midHit = 0;
+      let trebleHit = 0;
+      for (let b = 0; b < this.tunnelBeatWaves.length; b++) {
+        const bw = this.tunnelBeatWaves[b];
+        const dz = Math.abs(depth - bw.z);
+        if (dz < 0.095) {
+          const k = 1 - dz / 0.095;
+          const hit = k * k * bw.strength;
+          if (bw.band === 'bass') bassHit = Math.max(bassHit, hit);
+          else if (bw.band === 'mid') midHit = Math.max(midHit, hit);
+          else trebleHit = Math.max(trebleHit, hit);
+        }
+      }
+
+      const beatScale = 1 + bassHit * 0.22 + bass * 0.03;
+      const radius = (0.22 / depth) * fov * 0.5 * beatScale;
+      if (radius > maxDrawR || radius < 4) continue;
+
+      const band = sampleSmoothBand(frame.freqData, proximity * 0.72, sens, 120);
+      const totalHit = Math.min(1.3, bassHit + midHit * 0.8 + trebleHit * 0.65);
+      const hue = this.getHue(depth * 165 + this.sceneStage * 22 + bassHit * 18 + midHit * 75 + trebleHit * 140);
+      const depthFade = Math.min(1, proximity * 1.55) * Math.min(1, (depth - 0.036) / 0.05);
+      const edgeFade = radius > maxDrawR * 0.84 ? Math.max(0, 1 - (radius - maxDrawR * 0.84) / (maxDrawR * 0.16)) : 1;
+      const alpha = Math.min(0.96, depthFade * edgeFade * (0.28 + band * 0.16 + totalHit * 0.58));
+      if (alpha <= 0.02) continue;
+
+      const rx = radius * (1 + Math.sin(this.wavePhase * 0.48 + r * 0.6) * (0.01 + midHit * 0.03));
+      const ry = radius * (1 - Math.sin(this.wavePhase * 0.48 + r * 0.6) * (0.01 + midHit * 0.03));
+      const rot = this.tunnelRoll + depth * 0.9;
+
+      // Glowing outer neon aura
+      ctx.beginPath();
+      ctx.ellipse(center.x, center.y, rx, ry, rot, 0, Math.PI * 2);
+      ctx.strokeStyle = `hsla(${hue}, 96%, ${58 + bassHit * 18 + midHit * 15}%, ${alpha * (0.2 + bassHit * 0.42 + midHit * 0.28)})`;
+      ctx.lineWidth = Math.max(2.0, Math.pow(proximity, 1.32) * (7.5 + bassHit * 13 + midHit * 6.5));
       ctx.stroke();
+
+      // Razor-crisp luminous inner rim
+      ctx.beginPath();
+      ctx.ellipse(center.x, center.y, rx, ry, rot, 0, Math.PI * 2);
+      ctx.strokeStyle = `hsla(${(hue + 18) % 360}, ${Math.max(24, 92 - (bassHit + trebleHit) * 44)}%, ${Math.min(99, 76 + bassHit * 18 + trebleHit * 22 + midHit * 12)}%, ${alpha})`;
+      ctx.lineWidth = Math.max(0.9, Math.pow(proximity, 1.2) * (1.8 + bassHit * 2.8 + midHit * 1.4 + trebleHit * 1.8));
+      ctx.stroke();
+    }
+
+    // 6. Dedicated Consecutive Band-Signature Shockwave Rings racing past the viewer
+    const screenDiag = Math.hypot(w, h) * 0.78;
+    for (let b = 0; b < this.tunnelBeatWaves.length; b++) {
+      const bw = this.tunnelBeatWaves[b];
+      const depth = Math.max(0.014, bw.z);
+      const proximity = 1 - depth;
+      const center = tunnelOffsetAt(depth);
+      const radius = (0.22 / depth) * fov * 0.52 * (1.05 + bw.strength * 0.11);
+      if (radius > screenDiag) continue;
+
+      const farFade = Math.min(1, proximity * 3.4);
+      const edgeSweepFade = radius > screenDiag * 0.74 ? Math.max(0, 1 - (radius - screenDiag * 0.74) / (screenDiag * 0.26)) : 1;
+      const wAlpha = Math.min(0.96, farFade * edgeSweepFade * (0.58 + bw.strength * 0.34));
+      if (wAlpha <= 0.02) continue;
+
+      if (bw.band === 'bass') {
+        ctx.beginPath();
+        ctx.arc(center.x, center.y, radius, 0, Math.PI * 2);
+        ctx.strokeStyle = `hsla(${bw.hue}, 100%, 66%, ${wAlpha * 0.44})`;
+        ctx.lineWidth = Math.max(5.5, proximity * 25 * bw.strength);
+        ctx.stroke();
+
+        ctx.beginPath();
+        ctx.arc(center.x, center.y, radius, 0, Math.PI * 2);
+        ctx.strokeStyle = `rgba(255, 250, 255, ${wAlpha * 0.94})`;
+        ctx.lineWidth = Math.max(2.0, proximity * 4.4 * bw.strength);
+        ctx.stroke();
+      } else if (bw.band === 'mid') {
+        const midPts: Point2D[] = [];
+        const segs = 44;
+        for (let s = 0; s < segs; s++) {
+          const ang = (s / segs) * Math.PI * 2;
+          const waveOffset = Math.sin(ang * 6 + this.wavePhase * 1.4 + depth * 5) * radius * 0.07 * bw.strength;
+          midPts.push({
+            x: center.x + Math.cos(ang) * (radius + waveOffset),
+            y: center.y + Math.sin(ang) * (radius + waveOffset),
+          });
+        }
+        traceSmoothSpline(ctx, midPts, true);
+        ctx.strokeStyle = `hsla(${bw.hue}, 96%, 72%, ${wAlpha * 0.36})`;
+        ctx.lineWidth = Math.max(3.2, proximity * 14 * bw.strength);
+        ctx.stroke();
+
+        traceSmoothSpline(ctx, midPts, true);
+        ctx.strokeStyle = `hsla(${(bw.hue + 24) % 360}, 85%, 90%, ${wAlpha * 0.88})`;
+        ctx.lineWidth = Math.max(1.3, proximity * 2.6 * bw.strength);
+        ctx.stroke();
+      } else {
+        ctx.beginPath();
+        ctx.arc(center.x, center.y, radius, 0, Math.PI * 2);
+        ctx.strokeStyle = `hsla(${bw.hue}, 90%, 84%, ${wAlpha * 0.32})`;
+        ctx.lineWidth = Math.max(1.8, proximity * 7 * bw.strength);
+        ctx.stroke();
+
+        ctx.beginPath();
+        ctx.arc(center.x, center.y, radius, 0, Math.PI * 2);
+        ctx.strokeStyle = `rgba(245, 252, 255, ${wAlpha * 0.92})`;
+        ctx.lineWidth = Math.max(0.9, proximity * 1.65 * bw.strength);
+        ctx.stroke();
+      }
+    }
+
+    // 7. Peripheral Viewer-Impact Shockwave Wash right as each consecutive wave wraps past the camera
+    if (this.tunnelWaveImpact > 0.025) {
+      const imp = this.tunnelWaveImpact;
+      const outerR = Math.hypot(w, h) * 0.56;
+      const innerR = outerR * (0.58 - imp * 0.08);
+      const impGrad = ctx.createRadialGradient(cx, cy, Math.max(1, innerR), cx, cy, outerR);
+      impGrad.addColorStop(0, 'rgba(0, 0, 0, 0)');
+      impGrad.addColorStop(0.62, `hsla(${this.tunnelImpactHue}, 100%, 66%, ${imp * 0.14})`);
+      impGrad.addColorStop(0.9, `hsla(${(this.tunnelImpactHue + 24) % 360}, 100%, 80%, ${imp * 0.28})`);
+      impGrad.addColorStop(1, `rgba(255, 252, 255, ${imp * 0.34})`);
+      ctx.fillStyle = impGrad;
+      ctx.fillRect(0, 0, w, h);
     }
 
     ctx.restore();
   }
 
   /**
-   * Geiss: Liquid Plasma Shader (Smooth Swirling Plasma & Single Stretched-Out Acoustic Wave)
-   * Lush organic liquid plasma paired with a single stretched-out, rounded, predictable acoustic ribbon.
+   * Lava Lamp (Full-Viewport Smooth Metaball Molten Wax Blobs & Slow Rising Bubbles)
+   * Lush, silky, evenly shaded molten wax fills the entire viewing window—slowly warming, rising,
+   * merging, stretching, and sinking alongside lazily drifting translucent bubbles.
    */
   private renderGeissPlasma(
     ctx: CanvasRenderingContext2D,
@@ -1123,104 +1858,325 @@ export class RetroVisualizerRenderer {
     sens: number,
     reducedMotion: boolean,
   ): void {
+    const cx = w * 0.5;
+    const cy = h * 0.5;
+    const dt = reducedMotion ? 0.35 : 1.0;
+    const t = this.flowTime * 0.36;
+
+    const bass = Math.min(1.3, this.smoothBass * sens);
+    const mid = Math.min(1.3, this.smoothMid * sens);
+    const treble = Math.min(1.3, this.smoothTreble * sens);
+    const pulse = Math.max(0, this.breathPulse);
+    const kick = this.beatPunch;
+    const snare = this.snarePunch;
+
+    // Vibrant smooth molten lava palette (warm coral/magenta/amber in cycle mode or faithful user theme)
+    const baseHue =
+      this.colorSpec.mode === 'cycle'
+        ? (this.hueClock * 0.45 + 344) % 360
+        : this.getHue(0);
+    const warmHue = (baseHue + 34) % 360;
+    const coolHue = (baseHue - 18 + 360) % 360;
+
+    // 1. Clean dark full-viewport liquid backdrop with a soft understated warm bottom glow
+    ctx.fillStyle = '#030306';
+    ctx.fillRect(0, 0, w, h);
+
+    ctx.save();
+    const baseGlow = ctx.createLinearGradient(0, h, 0, h * 0.25);
+    baseGlow.addColorStop(0, `hsla(${warmHue}, 92%, 48%, ${0.12 + bass * 0.06})`);
+    baseGlow.addColorStop(0.45, `hsla(${baseHue}, 82%, 34%, ${0.04 + bass * 0.02})`);
+    baseGlow.addColorStop(1, 'rgba(0, 0, 0, 0)');
+    ctx.fillStyle = baseGlow;
+    ctx.fillRect(0, 0, w, h);
+    ctx.restore();
+
+    const aspect = w / Math.max(1, h);
+
+    // 2. Slow, hypnotic, dreamy thermal buoyancy physics spanning the entire viewing window
+    const audioThermalBoost = 1 + bass * 0.38 + kick * 0.22;
+    for (let i = 0; i < this.lavaBlobs.length; i++) {
+      const b = this.lavaBlobs[i];
+
+      // Slowly warm near the bottom, slowly cool near the top
+      if (b.y > 0.38) {
+        const heatFactor = (b.y - 0.38) / 0.62;
+        b.temp = Math.min(1, b.temp + (0.0012 + heatFactor * 0.0022) * audioThermalBoost * dt);
+      } else if (b.y < -0.38) {
+        const coolFactor = (-0.38 - b.y) / 0.62;
+        b.temp = Math.max(0, b.temp - (0.0011 + coolFactor * 0.002) * (1 + mid * 0.2) * dt);
+      } else {
+        b.temp += (b.y * 0.00022 + Math.sin(t * 0.65 + b.phase) * 0.00028) * dt;
+        b.temp = Math.max(0.04, Math.min(0.96, b.temp));
+      }
+
+      // Gentle buoyant lift (warm rises, cool sinks) + subtle smooth bass drift
+      const buoyancy = -(b.temp - 0.5) * (0.00016 + bass * 0.0001);
+      const gentleBassLift = kick > 0.2 && b.y > -0.35 ? -kick * 0.00009 : 0;
+      b.vy += (buoyancy + gentleBassLift) * dt;
+
+      // Lazy horizontal drift across the entire width so blobs gradually wander, meet, and merge
+      const driftX =
+        Math.sin(t * b.wobbleSpeed + b.phase + b.y * 1.4) * (0.000095 + mid * 0.00006) -
+        b.x * 0.000045;
+      b.vx += driftX * dt;
+
+      // Thick, dreamy viscous wax damping
+      b.vx *= Math.pow(0.986, dt);
+      b.vy *= Math.pow(0.988, dt);
+
+      // Slow, relaxing maximum velocities
+      const maxVy = 0.0034 + bass * 0.0018 + kick * 0.0009;
+      const maxVx = 0.0022 + mid * 0.001;
+      b.vy = Math.max(-maxVy, Math.min(maxVy, b.vy));
+      b.vx = Math.max(-maxVx, Math.min(maxVx, b.vx));
+
+      b.x += b.vx * dt;
+      b.y += b.vy * dt;
+
+      // Full-viewport soft walls
+      const wallX = 0.94;
+      if (b.x < -wallX) {
+        b.x = -wallX;
+        b.vx = Math.abs(b.vx) * 0.5 + 0.00025;
+      } else if (b.x > wallX) {
+        b.x = wallX;
+        b.vx = -Math.abs(b.vx) * 0.5 - 0.00025;
+      }
+
+      const topLimit = -0.88;
+      const botLimit = 0.92;
+      if (b.y < topLimit) {
+        b.y = topLimit;
+        b.vy = Math.abs(b.vy) * 0.3;
+        b.temp = Math.max(0.06, b.temp - 0.012 * dt);
+      } else if (b.y > botLimit) {
+        b.y = botLimit;
+        b.vy = -Math.abs(b.vy) * 0.28;
+        b.temp = Math.min(0.94, b.temp + 0.014 * dt);
+      }
+    }
+
+    // 3. Build metaball array spanning the full viewport (13 floating blobs + 5 bottom wax bed pillows)
+    const metaX: number[] = [];
+    const metaY: number[] = [];
+    const metaR2: number[] = [];
+    const metaSquishY: number[] = [];
+
+    const pulseScale = 1 + pulse * 0.055 + bass * 0.045;
+    for (let i = 0; i < this.lavaBlobs.length; i++) {
+      const b = this.lavaBlobs[i];
+      const bandVal = samplePeriodicBand(frame.freqData, i / this.lavaBlobs.length, sens, 90, 0.1);
+      const breath =
+        1 +
+        Math.sin(t * b.wobbleSpeed * 1.4 + b.phase) * 0.055 +
+        bandVal * 0.075 +
+        (b.temp - 0.5) * 0.09;
+      const effR = b.r * breath * pulseScale;
+      // Gentle smooth vertical elongation as blobs slowly glide up or down
+      const stretchY = 1 + Math.min(0.18, Math.abs(b.vy) * 32);
+      metaX.push(b.x);
+      metaY.push(b.y);
+      metaR2.push(effR * effR);
+      metaSquishY.push(1 / stretchY);
+    }
+
+    // Smooth undulating heated wax bed spanning the entire bottom of the viewing window
+    for (let k = -2; k <= 2; k++) {
+      const bx = k * 0.42 + Math.sin(t * 0.55 + k * 1.7) * 0.08;
+      const by = 0.99 + Math.cos(t * 0.65 + k * 2.1) * 0.03 - bass * 0.02;
+      const br = (k === 0 ? 0.3 : 0.25) * (1 + bass * 0.06);
+      metaX.push(bx);
+      metaY.push(by);
+      metaR2.push(br * br);
+      metaSquishY.push(1.55); // soft flat molten wax floor
+    }
+
+    // Gentle cool wax pools resting along the very top edge
+    for (let k = -1; k <= 1; k += 2) {
+      metaX.push(k * 0.46 + Math.sin(t * 0.42 + k) * 0.1);
+      metaY.push(-1.02 + Math.cos(t * 0.5 + k) * 0.02);
+      metaR2.push(0.18 * 0.18 * (1 + mid * 0.05));
+      metaSquishY.push(1.6);
+    }
+
+    const metaCount = metaX.length;
+
+    // 4. Render silky, evenly shaded molten wax across the full viewport (no bullseye dots or pointy specular nubs)
     const pCtx = this.plasmaCtx;
     const img = this.plasmaImageData;
-
     if (pCtx && img) {
       const pw = img.width;
       const ph = img.height;
       const data = img.data;
-      const t = this.flowTime * (reducedMotion ? 0.35 : 1.05);
-      const bassSwell = 0.88 + this.smoothBass * 1.25 + this.beatPunch * 0.35;
-      const hueRad = (this.hueClock * Math.PI) / 180;
-      const rotAng = this.swirlAngle * 0.2;
-      const cosR = Math.cos(rotAng);
-      const sinR = Math.sin(rotAng);
+
+      // Smooth continuous molten wax palette: warm luminous glow below -> rich velvety lava mid -> deep smooth top
+      const [warmR, warmG, warmB] = hslToRgb(warmHue, 0.96, 0.62);
+      const [midR, midG, midB] = hslToRgb(baseHue, 0.92, 0.5);
+      const [coolR, coolG, coolB] = hslToRgb(coolHue, 0.88, 0.44);
+
+      const threshold = 1.0;
+      const edgeLow = 0.88;
+      const edgeSpan = 0.24; // wide silky smoothstep edge for butter-smooth organic wax contours
+      const haloLow = 0.62;
+      const glowPulse = 1 + bass * 0.12 + pulse * 0.06;
 
       let idx = 0;
-      for (let y = 0; y < ph; y++) {
-        const ny0 = (y / ph - 0.5) * 3.6;
-        for (let x = 0; x < pw; x++) {
-          const nx0 = (x / pw - 0.5) * 5.2;
-          const nx = nx0 * cosR - ny0 * sinR;
-          const ny = nx0 * sinR + ny0 * cosR;
+      for (let py = 0; py < ph; py++) {
+        const ny = (py / (ph - 1)) * 2 - 1; // -1 (top) .. +1 (bottom)
+        // Smooth vertical lamp illumination gradient (warmer near bottom heater, deeper toward top)
+        const vNorm = (ny + 1) * 0.5; // 0 (top) .. 1 (bottom)
+        const vSmooth = vNorm * vNorm * (3 - 2 * vNorm);
 
-          const wx = nx + Math.sin(ny * 1.35 + t * 0.9) * 0.95 + Math.cos((nx - ny) * 0.75 - t * 0.65) * 0.52;
-          const wy = ny + Math.cos(nx * 1.2 - t * 0.8) * 0.95 + Math.sin((nx + ny) * 0.7 + t * 0.72) * 0.52;
+        // Pre-blend row wax color once per scanline for creamy uniform velvet wax shading
+        let rowR: number;
+        let rowG: number;
+        let rowB: number;
+        if (vSmooth < 0.5) {
+          const k = vSmooth * 2;
+          rowR = coolR + (midR - coolR) * k;
+          rowG = coolG + (midG - coolG) * k;
+          rowB = coolB + (midB - coolB) * k;
+        } else {
+          const k = (vSmooth - 0.5) * 2;
+          rowR = midR + (warmR - midR) * k;
+          rowG = midG + (warmG - midG) * k;
+          rowB = midB + (warmB - midB) * k;
+        }
 
-          const r = Math.sqrt(wx * wx + wy * wy);
-          const v =
-            (Math.sin(wx * 1.05 + Math.cos(wy * 1.15 + t)) +
-              Math.cos(wy * 1.1 - Math.sin(wx * 1.0 - t * 0.8)) +
-              Math.sin(r * (1.55 * bassSwell) - t * 1.35)) /
-            3;
+        for (let px = 0; px < pw; px++) {
+          const nx = (px / (pw - 1)) * 2 - 1;
 
-          // Subtle, nearly transparent atmospheric plasma backdrop so the centered wave ribbon leads cleanly
-          const glow =
-            Math.pow(Math.max(0, Math.min(1.0, (v + 0.85) * 0.5)), 1.7) *
-            (0.18 + this.smoothBass * 0.16 + this.beatPunch * 0.06);
+          let field = 0;
+          let gy = 0;
 
-          if (this.colorSpec.mode === 'cycle') {
-            data[idx++] = Math.min(255, Math.floor((0.5 + 0.5 * Math.sin(v * 3.1 + hueRad)) * 205 * glow));
-            data[idx++] = Math.min(255, Math.floor((0.5 + 0.5 * Math.sin(v * 3.1 + hueRad + 2.094)) * 205 * glow));
-            data[idx++] = Math.min(255, Math.floor((0.5 + 0.5 * Math.sin(v * 3.1 + hueRad + 4.188)) * 225 * glow));
-          } else {
-            const localHue = this.colorSpec.baseHue + v * this.colorSpec.spread * 1.55;
-            const [cr, cg, cb] = hslToRgb(localHue, 0.9, Math.min(0.42, glow * 0.42));
-            data[idx++] = cr;
-            data[idx++] = cg;
-            data[idx++] = cb;
+          for (let m = 0; m < metaCount; m++) {
+            const dx = (nx - metaX[m]) * aspect;
+            const dy = (ny - metaY[m]) * metaSquishY[m];
+            const d2 = dx * dx + dy * dy + 0.0012;
+            const contrib = metaR2[m] / d2;
+            field += contrib;
+            gy -= dy * (contrib / d2);
           }
-          data[idx++] = 255;
+
+          if (field < haloLow) {
+            data[idx++] = 0;
+            data[idx++] = 0;
+            data[idx++] = 0;
+            data[idx++] = 0;
+            continue;
+          }
+
+          if (field < edgeLow) {
+            // Soft subtle warm glow right along the outside of the wax
+            const haloT = (field - haloLow) / (edgeLow - haloLow);
+            const haloAlpha = haloT * haloT * (0.2 + bass * 0.08);
+            data[idx++] = Math.min(255, Math.round(rowR * 0.92));
+            data[idx++] = Math.min(255, Math.round(rowG * 0.92));
+            data[idx++] = Math.min(255, Math.round(rowB * 0.92));
+            data[idx++] = Math.min(255, Math.round(haloAlpha * 255));
+            continue;
+          }
+
+          // Silky anti-aliased liquid wax silhouette
+          const edgeT = Math.max(0, Math.min(1, (field - edgeLow) / edgeSpan));
+          const smoothEdge = edgeT * edgeT * (3 - 2 * edgeT);
+
+          // Gentle broad volumetric curvature (smooth matte-glossy wax with zero center dot or bullseye ring)
+          const belly = Math.min(1, Math.max(0, (field - threshold) * 0.22));
+          // Soft bottom-lit warmth along undersides of curved blobs (using vertical gradient sign only)
+          const underBounce = gy > 0 ? Math.min(0.18, (gy / (field * field + 0.8)) * 0.22) : 0;
+          const shade = (0.86 + smoothEdge * 0.12 + belly * 0.08 + underBounce) * glowPulse;
+
+          // Blend softly with a touch of warm under-glow on the underside of each blob
+          const cr = rowR * shade + warmR * underBounce * 0.45;
+          const cg = rowG * shade + warmG * underBounce * 0.45;
+          const cb = rowB * shade + warmB * underBounce * 0.35;
+
+          data[idx++] = Math.max(0, Math.min(255, Math.round(cr)));
+          data[idx++] = Math.max(0, Math.min(255, Math.round(cg)));
+          data[idx++] = Math.max(0, Math.min(255, Math.round(cb)));
+          data[idx++] = Math.min(255, Math.round((0.2 + smoothEdge * 0.8) * 255));
         }
       }
 
       pCtx.putImageData(img, 0, 0);
+
+      // Draw seamlessly across 100% of the entire viewing window
       ctx.save();
       ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
       ctx.drawImage(this.plasmaCanvas, 0, 0, w, h);
-
-      const vig = ctx.createRadialGradient(w / 2, h / 2, Math.min(w, h) * 0.08, w / 2, h / 2, Math.max(w, h) * 0.62);
-      vig.addColorStop(0, 'rgba(0,0,0,0.18)');
-      vig.addColorStop(0.55, 'rgba(0,0,0,0.68)');
-      vig.addColorStop(1, 'rgba(0,0,0,0.95)');
-      ctx.fillStyle = vig;
-      ctx.fillRect(0, 0, w, h);
       ctx.restore();
     }
 
-    // Single stretched-out, smoothly rounded Geiss horizon wave surging dynamically with the music
-    const steps = 64;
-    const pts: Point2D[] = [];
-    const swellAmp = h * (0.075 + this.smoothBass * 0.095 + Math.max(0, this.breathPulse) * 0.085 + this.smoothMid * 0.065) * sens;
-    const waveTilt = Math.sin(this.scenePhase * 0.75) * h * 0.055 * (this.morphWeights[1] + this.morphWeights[3]);
-
-    for (let i = 0; i <= steps; i++) {
-      const frac = i / steps;
-      const sample = sampleSmoothWave(frame.timeData, frac * 0.65) * sens;
-      const phase = frac * Math.PI * 2 * 1.35 - this.wavePhase * 0.92;
-      const smoothWave = Math.sin(phase) * 0.72 + Math.sin(phase * 0.5 + 0.5) * 0.28;
-      pts.push({
-        x: frac * w,
-        y: h * 0.5 + (frac - 0.5) * waveTilt + smoothWave * swellAmp + sample * h * 0.105,
-      });
-    }
-
-    const ribbonHue =
-      this.colorSpec.mode === 'cycle' ? (this.hueClock + 145) % 360 : this.getHue(16);
-
+    // 5. Slow, dreamy translucent rising bubbles floating across the entire viewing window
     ctx.save();
-    ctx.globalCompositeOperation = 'lighter';
-    ctx.lineCap = 'round';
-    traceSmoothSpline(ctx, pts, false);
-    ctx.strokeStyle = `hsla(${ribbonHue}, 100%, 74%, ${0.26 + Math.max(0, this.breathPulse) * 0.14})`;
-    ctx.lineWidth = 12 + Math.max(0, this.breathPulse) * 7;
-    ctx.stroke();
+    const bubbleSpeedMul = (1 + mid * 0.35 + treble * 0.25 + snare * 0.35) * dt;
+    const minDim = Math.min(w, h);
+    const rScale = Math.max(0.75, minDim / 540);
 
-    traceSmoothSpline(ctx, pts, false);
-    ctx.strokeStyle = `hsla(${(ribbonHue + 20) % 360}, 100%, 90%, 0.9)`;
-    ctx.lineWidth = 2.2 + this.beatPunch * 0.9;
-    ctx.stroke();
+    for (let i = 0; i < this.lavaBubbles.length; i++) {
+      const bub = this.lavaBubbles[i];
+      bub.y -= bub.vy * bubbleSpeedMul;
+      const swayX = Math.sin(t * bub.swayFreq * 1.4 + bub.swayPhase) * bub.swayAmp;
+
+      if (bub.y < -1.04) {
+        bub.y = 1.02 + Math.random() * 0.08;
+        bub.x = (Math.random() - 0.5) * 1.92;
+        bub.r = 2.0 + Math.random() * 7.0;
+        bub.vy = 0.0008 + Math.random() * 0.0019;
+        bub.alpha = 0.22 + Math.random() * 0.36;
+      }
+
+      const px = cx + (bub.x + swayX) * (w * 0.5);
+      const py = cy + bub.y * (h * 0.5);
+      const bubPulse = 1 + treble * 0.09 + snare * 0.08 + Math.sin(t * 1.6 + bub.swayPhase) * 0.04;
+      const br = bub.r * rScale * bubPulse;
+
+      const edgeFade = Math.min(1, (1.02 - Math.abs(bub.y)) / 0.14);
+      const alpha = bub.alpha * Math.max(0, edgeFade);
+      if (alpha <= 0.02) continue;
+
+      const bHue = (warmHue + bub.hueShift + 360) % 360;
+
+      const bGrad = ctx.createRadialGradient(
+        px - br * 0.26,
+        py - br * 0.26,
+        br * 0.08,
+        px,
+        py,
+        br,
+      );
+      bGrad.addColorStop(0, `hsla(${bHue}, 85%, 92%, ${alpha * 0.36})`);
+      bGrad.addColorStop(0.58, `hsla(${bHue}, 90%, 66%, ${alpha * 0.14})`);
+      bGrad.addColorStop(0.88, `hsla(${baseHue}, 94%, 64%, ${alpha * 0.44})`);
+      bGrad.addColorStop(1, `hsla(${warmHue}, 100%, 82%, ${alpha * 0.72})`);
+
+      ctx.beginPath();
+      ctx.arc(px, py, br, 0, Math.PI * 2);
+      ctx.fillStyle = bGrad;
+      ctx.fill();
+
+      ctx.strokeStyle = `hsla(${bHue}, 100%, 84%, ${alpha * 0.55})`;
+      ctx.lineWidth = Math.max(0.8, br * 0.11);
+      ctx.stroke();
+
+      if (br >= 2.8) {
+        ctx.beginPath();
+        ctx.ellipse(
+          px - br * 0.33,
+          py - br * 0.33,
+          br * 0.22,
+          br * 0.13,
+          -Math.PI * 0.25,
+          0,
+          Math.PI * 2,
+        );
+        ctx.fillStyle = `rgba(255, 255, 255, ${Math.min(0.82, alpha * 0.98)})`;
+        ctx.fill();
+      }
+    }
     ctx.restore();
   }
 
@@ -1245,7 +2201,7 @@ export class RetroVisualizerRenderer {
       ? 0.984 - this.smoothBass * 0.016
       : 1.018 + this.smoothBass * 0.032 + this.zoomKick * 0.022;
     const rot = this.spinDir * (-0.01 + Math.sin(this.flowTime * 0.48) * 0.018);
-    this.applyLiquidFeedback(ctx, w, h, zoom, rot, 0, 0, 0.77, reducedMotion, cx, cy, 0.46);
+    this.applyLiquidFeedback(ctx, w, h, zoom, rot, 0, 0, 0.78, reducedMotion, cx, cy, 0.46, true);
 
     const maxR = minDim * (0.38 + Math.max(0, this.breathPulse) * 0.11 - this.morphWeights[2] * 0.06);
     const folds = Math.max(5, Math.min(7, Math.round(this.symmetrySmooth) + 1));
@@ -1331,7 +2287,7 @@ export class RetroVisualizerRenderer {
       ? 0.985 - this.smoothBass * 0.015
       : 1.016 + this.smoothBass * 0.026 + this.zoomKick * 0.02;
     const rot = this.spinDir * (0.01 + this.smoothMid * 0.014) * Math.sin(this.flowTime * 0.48 + 0.5);
-    this.applyLiquidFeedback(ctx, w, h, zoom, rot, 0, 0, 0.76, reducedMotion, cx, cy, 0.48);
+    this.applyLiquidFeedback(ctx, w, h, zoom, rot, 0, 0, 0.77, reducedMotion, cx, cy, 0.46);
 
     ctx.save();
     ctx.translate(cx, cy);
@@ -1473,11 +2429,15 @@ export class RetroVisualizerRenderer {
       const val = this.smoothBars[i];
 
       const x = padX + i * (barW + gap);
+      // Authentic Classic Windows Media Player peak-hold hang time before gravity drop
       if (val >= this.peaks[i]) {
         this.peaks[i] = val;
         this.peakVel[i] = 0;
+        this.peakHold[i] = 11;
+      } else if (this.peakHold[i] > 0) {
+        this.peakHold[i] -= Math.max(0.5, 60 / this.effectiveFPS);
       } else {
-        this.peakVel[i] += 0.0011;
+        this.peakVel[i] += 0.0012 * (60 / this.effectiveFPS);
         this.peaks[i] = Math.max(0, this.peaks[i] - this.peakVel[i]);
       }
 
@@ -1924,9 +2884,9 @@ export class RetroVisualizerRenderer {
   }
 
   /**
-   * Firestorm (Smooth, Stretched-Out Rolling Flame Waves & Rising Thermal Glow)
-   * Continuous, predictable rounded flame swells with dynamic beat-accelerated roll speed
-   * and staggered bass-to-treble cascade lifts — no random dots, erratic lines, or pointed cusps.
+   * Firestorm (Classic WMP Firestorm Reimagined in Crisp HiDPI Optical Thermal Convection)
+   * Real-time upward buoyancy advection with Planck blackbody thermal cooling (white-hot -> gold -> orange -> crimson -> black),
+   * 44-band audio-reactive sculpted flame spires, blazing live waveform ignition ribbon, and physics-driven ember sparks.
    */
   private renderFirestorm(
     ctx: CanvasRenderingContext2D,
@@ -1937,125 +2897,342 @@ export class RetroVisualizerRenderer {
     reducedMotion: boolean,
   ): void {
     const cx = w * 0.5;
-    const minDim = Math.min(w, h);
+    const fpsScale = 60 / this.effectiveFPS;
+    const dt = (reducedMotion ? 0.32 : 1.0) * fpsScale;
+
+    const bass = Math.min(1.5, this.smoothBass * sens);
+    const mid = Math.min(1.5, this.smoothMid * sens);
+    const treble = Math.min(1.5, this.smoothTreble * sens);
+    const kick = this.beatPunch;
+    const snare = this.snarePunch;
     const spring = Math.max(0, this.breathPulse);
-    const dyn = Math.min(1.55, 0.34 + this.smoothBass * 0.78 + spring * 0.58);
+    const audioEnergy = Math.min(1.5, bass * 0.55 + mid * 0.35 + treble * 0.25 + kick * 0.5);
 
-    const baseHue =
-      this.colorSpec.mode === 'cycle'
-        ? (16 + Math.sin(this.flowTime * 0.36) * 18 + 360) % 360
-        : this.colorSpec.baseHue;
-    const hotHue = (baseHue + 30) % 360;
-    const emberHue = (baseHue - 12 + 360) % 360;
+    // Relative Butterchurn surges make drops unmistakably explosive even on softer mastered tracks
+    const bassSurge = Math.max(0, this.bcRel[0] - 1.05);
+    const trebSurge = Math.max(0, this.bcRel[2] - 1.08);
 
-    if (this.feedbackCanvas.width !== w || this.feedbackCanvas.height !== h) {
-      this.feedbackCanvas.width = w;
-      this.feedbackCanvas.height = h;
+    this.fireRise += dt * (0.065 + bass * 0.11 + kick * 0.14 + spring * 0.06);
+    this.fireDraft += dt * (0.032 + mid * 0.055 + snare * 0.05);
+
+    const customMode = this.colorSpec.mode !== 'cycle';
+    const baseHue = customMode ? this.colorSpec.baseHue : 18;
+    const outerHue = customMode ? (baseHue - 14 + 360) % 360 : 6;
+    const midHue = customMode ? (baseHue + 10) % 360 : 28;
+    const coreHue = customMode ? (baseHue + 28) % 360 : 48;
+
+    // 1. HiDPI Upward Thermal Buoyancy Advection (pulls every waveform flicker & flame spire skyward)
+    const srcDpr = Math.max(1, Math.min(1.5, ctx.canvas.width / Math.max(1, w)));
+    const fbW = Math.max(1, Math.round(w * srcDpr));
+    const fbH = Math.max(1, Math.round(h * srcDpr));
+    if (this.feedbackCanvas.width !== fbW || this.feedbackCanvas.height !== fbH) {
+      this.feedbackCanvas.width = fbW;
+      this.feedbackCanvas.height = fbH;
     }
     const fb = this.feedbackCtx;
     if (fb) {
-      fb.clearRect(0, 0, w, h);
-      fb.drawImage(ctx.canvas, 0, 0, w, h);
-    }
-
-    ctx.fillStyle = '#000000';
-    ctx.fillRect(0, 0, w, h);
-
-    // Smooth, steady upward thermal rise accelerating smoothly on kicks & fading cleanly into pitch black
-    const gentleDrift = Math.sin(this.flowTime * 0.75) * (2.2 + this.smoothMid * 2.4);
-    if (fb && !reducedMotion) {
-      const lift = 4.2 + this.smoothBass * 8.5 + spring * 6.5;
-      ctx.save();
-      ctx.imageSmoothingEnabled = true;
-      ctx.globalAlpha = 0.76;
-      ctx.translate(cx + gentleDrift, h * 0.68 - lift);
-      ctx.scale(1.008 + this.smoothBass * 0.014, 1.034 + this.smoothMid * 0.025 + spring * 0.018);
-      ctx.drawImage(this.feedbackCanvas, -cx, -h * 0.68, w, h);
-      ctx.restore();
-
-      const skyFade = ctx.createLinearGradient(0, 0, 0, h * 0.58);
-      skyFade.addColorStop(0, 'rgba(0, 0, 0, 0.62)');
-      skyFade.addColorStop(0.6, 'rgba(0, 0, 0, 0.24)');
-      skyFade.addColorStop(1, 'rgba(0, 0, 0, 0)');
-      ctx.fillStyle = skyFade;
-      ctx.fillRect(0, 0, w, h * 0.58);
+      fb.clearRect(0, 0, fbW, fbH);
+      fb.drawImage(ctx.canvas, 0, 0, fbW, fbH);
     }
 
     ctx.save();
+    ctx.fillStyle = '#000000';
+    ctx.fillRect(0, 0, w, h);
+
+    if (fb && !reducedMotion) {
+      const originY = h * 0.96;
+      const risePx = (2.6 + bass * 7.8 + kick * 10.5 + bassSurge * 4.5) * fpsScale;
+      const swayPx =
+        (Math.sin(this.fireDraft * 1.15) * (1.1 + mid * 2.6) +
+          Math.cos(this.fireDraft * 2.1) * (0.5 + snare * 2.1)) *
+        fpsScale;
+      const decayAlpha = Math.pow(Math.min(0.91, 0.78 + audioEnergy * 0.085), fpsScale);
+
+      ctx.save();
+      ctx.globalAlpha = decayAlpha;
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
+      ctx.translate(cx + swayPx, originY - risePx);
+      ctx.rotate(Math.sin(this.fireDraft * 0.85) * 0.0028 * (0.5 + mid));
+      // Natural flame taper: slightly narrows horizontally as heat accelerates vertically
+      ctx.scale(0.9965, 1.012 + bass * 0.014 + kick * 0.012);
+      ctx.drawImage(this.feedbackCanvas, -cx, -originY, w, h);
+      ctx.restore();
+
+      // Physical Planck Blackbody Thermal Cooling: white-hot cores cool into gold -> fiery orange -> crimson -> pure black
+      ctx.save();
+      ctx.globalCompositeOperation = 'multiply';
+      if (!customMode) {
+        ctx.fillStyle = 'rgb(252, 188, 118)';
+      } else {
+        const [cr, cg, cb] = hslToRgb(baseHue, 0.92, 0.56);
+        const coolR = Math.round(115 + cr * 0.54);
+        const coolG = Math.round(115 + cg * 0.54);
+        const coolB = Math.round(115 + cb * 0.54);
+        ctx.fillStyle = `rgb(${coolR}, ${coolG}, ${coolB})`;
+      }
+      ctx.fillRect(0, 0, w, h);
+      ctx.restore();
+
+      // Clean top thermal dissipation so towering drops fade organically into pitch black
+      const topFade = ctx.createLinearGradient(0, 0, 0, h * 0.34);
+      topFade.addColorStop(0, 'rgba(0, 0, 0, 0.58)');
+      topFade.addColorStop(0.55, 'rgba(0, 0, 0, 0.16)');
+      topFade.addColorStop(1, 'rgba(0, 0, 0, 0)');
+      ctx.fillStyle = topFade;
+      ctx.fillRect(0, 0, w, h * 0.34);
+    }
+    ctx.restore();
+
+    // 2. Beat-Triggered Localized Hearth Ignition Flare along the bottom floor
+    const hearthStrength = Math.min(0.68, 0.1 + bass * 0.24 + kick * 0.28 + bassSurge * 0.14);
+    const hearthGrad = ctx.createRadialGradient(
+      cx,
+      h * 1.02,
+      w * 0.02,
+      cx,
+      h * 0.98,
+      w * (0.34 + bass * 0.14 + kick * 0.1),
+    );
+    hearthGrad.addColorStop(0, `hsla(${coreHue}, 100%, 72%, ${hearthStrength})`);
+    hearthGrad.addColorStop(0.35, `hsla(${midHue}, 100%, 50%, ${hearthStrength * 0.52})`);
+    hearthGrad.addColorStop(0.75, `hsla(${outerHue}, 96%, 32%, ${hearthStrength * 0.18})`);
+    hearthGrad.addColorStop(1, 'rgba(0, 0, 0, 0)');
+    ctx.save();
     ctx.globalCompositeOperation = 'lighter';
+    ctx.fillStyle = hearthGrad;
+    ctx.fillRect(0, h * 0.45, w, h * 0.55);
+
+    // 3. 44-Band Symmetrical Audio-Reactive Sculpted Flame Spires
+    const bandCount = this.fireBands.length;
+    const halfSpan = w * 0.47;
+    const baseY = h * 0.96;
+    const colSpacing = (halfSpan * 2) / (bandCount - 1);
+    const attackRate = 1 - Math.pow(0.42, fpsScale);
+    const releaseRate = Math.pow(0.81, fpsScale);
+    const peakDecay = Math.pow(0.88, fpsScale);
+
+    for (let i = 0; i < bandCount; i++) {
+      const u = i / (bandCount - 1); // 0..1 across width
+      const symDist = Math.abs(u * 2 - 1); // 0 at center (bass), 1 at outer flanks (treble)
+      const edgeTaper = Math.pow(Math.max(0.06, 1 - symDist * symDist * 0.86), 0.72);
+
+      // Map center columns to booming bass/sub-bass, mid columns to vocals/leads, outer edges to crisp highs
+      const freqPos = Math.pow(symDist, 1.25) * 0.82;
+      const rawBand = sampleSmoothBand(frame.freqData, freqPos, sens, 140);
+      const bandBoost =
+        symDist < 0.35
+          ? rawBand * (1.18 + bassSurge * 0.42) + kick * 0.38 * (1 - symDist * 2.4)
+          : symDist < 0.7
+            ? rawBand * (1.12 + mid * 0.25) + snare * 0.28
+            : rawBand * (1.28 + trebSurge * 0.45) + snare * 0.24;
+
+      const target = Math.min(1.45, bandBoost * edgeTaper);
+      const prev = this.fireBands[i];
+      const next = target > prev ? prev + (target - prev) * attackRate : prev * releaseRate + target * (1 - releaseRate);
+      this.fireBands[i] = next;
+
+      // Track sudden band ignition spikes to flare white-hot tips & launch sparks
+      const delta = Math.max(0, target - prev);
+      this.firePeaks[i] = Math.min(1.5, Math.max(this.firePeaks[i] * peakDecay, delta * 2.4));
+
+      const x = cx + (u * 2 - 1) * halfSpan;
+      // Wide dynamic range: quiet smoldering coals -> towering flames surging near top on heavy beats
+      const flicker =
+        Math.sin(this.fireRise * 3.4 + i * 1.37) * 0.14 +
+        Math.cos(this.fireRise * 5.6 - i * 2.13) * 0.08;
+      const spireHeight =
+        h *
+        Math.min(
+          0.86,
+          (0.032 + next * (0.44 + bass * 0.14 + kick * 0.12) + this.firePeaks[i] * 0.11) *
+            (0.88 + flicker) *
+            (0.42 + edgeTaper * 0.65),
+        );
+
+      if (spireHeight < 6) continue;
+
+      const flameW = colSpacing * (1.35 + next * 0.62);
+      const curl =
+        (Math.sin(this.fireRise * 2.6 + i * 0.92) * 0.55 +
+          Math.cos(this.fireDraft * 2.2 - i * 0.45) * 0.45) *
+        flameW *
+        (0.45 + mid * 0.65 + snare * 0.5);
+      const tipX = x + curl;
+      const tipY = baseY - spireHeight;
+
+      // Outer crimson-to-orange sculpted flame tongue
+      const outerGrad = ctx.createLinearGradient(x, baseY, tipX, tipY);
+      outerGrad.addColorStop(0, `hsla(${midHue}, 100%, 56%, ${Math.min(0.85, 0.34 + next * 0.42)})`);
+      outerGrad.addColorStop(0.45, `hsla(${outerHue + 6}, 100%, 46%, ${Math.min(0.68, 0.22 + next * 0.34)})`);
+      outerGrad.addColorStop(0.82, `hsla(${outerHue}, 96%, 34%, ${Math.min(0.32, 0.08 + next * 0.18)})`);
+      outerGrad.addColorStop(1, 'rgba(0, 0, 0, 0)');
+
+      ctx.fillStyle = outerGrad;
+      ctx.beginPath();
+      ctx.moveTo(x - flameW * 0.72, baseY + 8);
+      ctx.bezierCurveTo(
+        x - flameW * 0.68,
+        baseY - spireHeight * 0.36,
+        tipX - flameW * 0.22,
+        baseY - spireHeight * 0.72,
+        tipX,
+        tipY,
+      );
+      ctx.bezierCurveTo(
+        tipX + flameW * 0.22,
+        baseY - spireHeight * 0.72,
+        x + flameW * 0.68,
+        baseY - spireHeight * 0.36,
+        x + flameW * 0.72,
+        baseY + 8,
+      );
+      ctx.closePath();
+      ctx.fill();
+
+      // Inner incandescent gold-to-white core tongue (flares brightly on every band strike)
+      const innerH = spireHeight * (0.48 + Math.min(0.28, this.firePeaks[i] * 0.22 + kick * 0.12));
+      const innerW = flameW * 0.44;
+      const innerTipX = x + curl * 0.55;
+      const innerTipY = baseY - innerH;
+      const coreAlpha = Math.min(0.95, 0.28 + next * 0.48 + this.firePeaks[i] * 0.35);
+      const innerGrad = ctx.createLinearGradient(x, baseY, innerTipX, innerTipY);
+      innerGrad.addColorStop(0, `hsla(${coreHue}, 100%, 92%, ${coreAlpha})`);
+      innerGrad.addColorStop(0.55, `hsla(${midHue + 8}, 100%, 66%, ${coreAlpha * 0.62})`);
+      innerGrad.addColorStop(1, 'rgba(0, 0, 0, 0)');
+
+      ctx.fillStyle = innerGrad;
+      ctx.beginPath();
+      ctx.moveTo(x - innerW, baseY + 4);
+      ctx.bezierCurveTo(
+        x - innerW * 0.75,
+        baseY - innerH * 0.42,
+        innerTipX - innerW * 0.18,
+        baseY - innerH * 0.76,
+        innerTipX,
+        innerTipY,
+      );
+      ctx.bezierCurveTo(
+        innerTipX + innerW * 0.18,
+        baseY - innerH * 0.76,
+        x + innerW * 0.75,
+        baseY - innerH * 0.42,
+        x + innerW,
+        baseY + 4,
+      );
+      ctx.closePath();
+      ctx.fill();
+
+      // Spawn crisp glowing embers straight from hot spiking flame tips
+      if (
+        !reducedMotion &&
+        this.fireEmbers.length < 130 &&
+        (this.firePeaks[i] > 0.22 || (next > 0.38 && Math.random() < 0.08 + snare * 0.18 + trebSurge * 0.12))
+      ) {
+        this.fireEmbers.push({
+          x: tipX + (Math.random() - 0.5) * flameW * 0.4,
+          y: tipY + spireHeight * (0.1 + Math.random() * 0.32),
+          vx: (Math.random() - 0.5) * (1.8 + snare * 3.4) + curl * 0.06,
+          vy: -(3.2 + next * 6.8 + kick * 5.2 + Math.random() * 3.4),
+          life: 0,
+          maxLife: 28 + Math.random() * 44,
+          size: 1.2 + Math.random() * 2.1 + kick * 0.6,
+          seed: Math.random() * Math.PI * 2,
+          heat: 0.75 + Math.random() * 0.25,
+        });
+      }
+    }
+
+    // 4. Classic WMP Firestorm Blazing Live Acoustic Waveform Ignition Ribbon
+    const waveN = this.fireWave.length;
+    const wavePts: Point2D[] = [];
+    const waveBaseY = h * 0.915;
+    const waveAmp = h * (0.095 + bass * 0.115 + kick * 0.085 + mid * 0.055);
+    const waveSmooth = 1 - Math.pow(0.45, fpsScale);
+
+    for (let i = 0; i < waveN; i++) {
+      const frac = i / (waveN - 1);
+      const tIdx = Math.min(frame.timeData.length - 1, Math.floor(frac * frame.timeData.length));
+      const rawSample = ((frame.timeData[tIdx] ?? 128) - 128) / 128;
+      // Hann window tapers edges gracefully so the fireline stays framed inside the stage
+      const win = Math.sin(frac * Math.PI);
+      const smoothWin = Math.pow(win, 0.75);
+      const bandIdx = Math.min(bandCount - 1, Math.floor(frac * bandCount));
+      const bandLift = this.fireBands[bandIdx] * h * 0.075;
+      const targetY = waveBaseY - bandLift - Math.abs(rawSample) * waveAmp * 0.55 * smoothWin + rawSample * waveAmp * smoothWin;
+
+      if (this.fireWave[i] === 0) {
+        this.fireWave[i] = targetY;
+      } else {
+        this.fireWave[i] += (targetY - this.fireWave[i]) * waveSmooth;
+      }
+
+      wavePts.push({
+        x: cx + (frac * 2 - 1) * halfSpan,
+        y: Math.min(h * 0.97, Math.max(h * 0.28, this.fireWave[i])),
+      });
+    }
+
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
 
-    // Subtle ember glow strictly beneath the base wave
-    const coreGrad = ctx.createRadialGradient(
-      cx,
-      h * 0.98,
-      0,
-      cx,
-      h * 0.94,
-      Math.max(w, h) * 0.42,
-    );
-    coreGrad.addColorStop(0, `hsla(${baseHue}, 98%, 50%, ${0.09 + dyn * 0.08})`);
-    coreGrad.addColorStop(0.55, `hsla(${emberHue}, 95%, 24%, ${0.03 + dyn * 0.04})`);
-    coreGrad.addColorStop(1, 'rgba(0, 0, 0, 0)');
-    ctx.fillStyle = coreGrad;
-    ctx.fillRect(0, 0, w, h);
+    // Outer fiery mantle stroke
+    traceSmoothSpline(ctx, wavePts, false);
+    ctx.strokeStyle = `hsla(${outerHue + 10}, 100%, 50%, ${0.28 + audioEnergy * 0.24})`;
+    ctx.lineWidth = 15 + bass * 12 + kick * 8;
+    ctx.stroke();
 
-    // 3 gently smoothed spectral energy bands
-    let lowBand = 0;
-    let midBand = 0;
-    let highBand = 0;
-    for (let b = 0; b < 16; b++) lowBand += frame.freqData[b] / 255;
-    for (let b = 16; b < 48; b++) midBand += frame.freqData[b] / 255;
-    for (let b = 48; b < 96; b++) highBand += frame.freqData[b] / 255;
-    lowBand = (lowBand / 16) * sens;
-    midBand = (midBand / 32) * sens;
-    highBand = (highBand / 48) * sens;
+    // Mid molten gold flame ribbon
+    traceSmoothSpline(ctx, wavePts, false);
+    ctx.strokeStyle = `hsla(${midHue + 12}, 100%, 66%, ${0.55 + audioEnergy * 0.28})`;
+    ctx.lineWidth = 5.2 + bass * 3.8 + kick * 3.2;
+    ctx.stroke();
 
-    // 3 broad, stretched-out, smoothly rounded rolling flame waves with staggered cascade lift & dynamic speed
-    const steps = 64;
-    const layerConfigs = [
-      { baseYFrac: 0.82, cycles: 1.35, speed: 1.05, phaseOffset: 0.0, energy: lowBand, ampFrac: 0.135, tap: 0 },
-      { baseYFrac: 0.73, cycles: 1.6, speed: 0.84, phaseOffset: 2.1, energy: midBand, ampFrac: 0.118, tap: 1 },
-      { baseYFrac: 0.64, cycles: 1.15, speed: 0.66, phaseOffset: 4.2, energy: highBand, ampFrac: 0.102, tap: 2 },
-    ];
+    // Razor-crisp white-hot incandescent core (drives upward thermal convection curtains!)
+    traceSmoothSpline(ctx, wavePts, false);
+    ctx.strokeStyle = `hsla(${coreHue}, 100%, 94%, ${0.72 + audioEnergy * 0.24})`;
+    ctx.lineWidth = 1.9 + snare * 1.4 + kick * 1.1;
+    ctx.stroke();
 
-    for (let layer = 0; layer < layerConfigs.length; layer++) {
-      const cfg = layerConfigs[layer];
-      const pts: Point2D[] = [];
-      const layerCascade = Math.max(0, this.ringCascade[cfg.tap]);
-      const baseY = h * (cfg.baseYFrac - layerCascade * 0.075);
-      const swellAmp =
-        h *
-        (cfg.ampFrac + this.smoothBass * 0.11 + cfg.energy * 0.11 + layerCascade * 0.085);
-
-      for (let i = 0; i <= steps; i++) {
-        const frac = i / steps;
-        // Pure continuous cosine/sine traveling wave integrated with wavePhase — accelerates smoothly on beats
-        const phase = frac * Math.PI * 2 * cfg.cycles - this.wavePhase * cfg.speed + cfg.phaseOffset;
-        const primaryWave = Math.sin(phase);
-        const roundedBody = Math.sin(phase * 0.5 + 0.6) * 0.35;
-        const y = baseY - (primaryWave * 0.72 + roundedBody * 0.28) * swellAmp;
-        pts.push({
-          x: frac * w,
-          y,
-        });
+    // 5. Physics-Driven Swirling Fire Embers & Sparks
+    for (let i = this.fireEmbers.length - 1; i >= 0; i--) {
+      const e = this.fireEmbers[i];
+      e.life += fpsScale;
+      if (e.life >= e.maxLife || e.y < -20 || e.x < -30 || e.x > w + 30) {
+        this.fireEmbers.splice(i, 1);
+        continue;
       }
 
-      // Lush outer molten flame aura
-      traceSmoothSpline(ctx, pts, false);
-      ctx.strokeStyle = `hsla(${layer === 0 ? emberHue : baseHue}, 100%, ${layer === 2 ? 60 : 50}%, ${0.24 + layerCascade * 0.18})`;
-      ctx.lineWidth = Math.max(15, minDim * (0.056 - layer * 0.008)) + layerCascade * 5;
+      const prevX = e.x;
+      const prevY = e.y;
+      const turb = Math.sin(this.fireRise * 3.8 + e.seed + e.y * 0.015) * (0.34 + mid * 0.45);
+      e.vx = e.vx * Math.pow(0.97, fpsScale) + turb * fpsScale;
+      // Buoyancy accelerates sparks upward on bass kicks
+      e.vy = e.vy * Math.pow(0.985, fpsScale) - (0.09 + bass * 0.22 + kick * 0.28) * fpsScale;
+      e.x += e.vx * fpsScale;
+      e.y += e.vy * fpsScale;
+
+      const age = e.life / e.maxLife;
+      const cool = Math.max(0, 1 - age);
+      const emberAlpha = Math.min(1, cool * cool * 1.4) * (0.65 + 0.35 * Math.sin(e.life * 0.9 + e.seed));
+      const emberHue = customMode
+        ? (baseHue + cool * 26) % 360
+        : 8 + cool * 42;
+      const emberLight = 44 + cool * 52;
+
+      // Glowing spark tail streak
+      ctx.strokeStyle = `hsla(${emberHue}, 100%, ${emberLight}%, ${emberAlpha * 0.78})`;
+      ctx.lineWidth = Math.max(0.8, e.size * (0.45 + cool * 0.75));
+      ctx.beginPath();
+      ctx.moveTo(prevX, prevY);
+      ctx.lineTo(e.x, e.y);
       ctx.stroke();
 
-      // Smooth incandescent inner flame ribbon
-      traceSmoothSpline(ctx, pts, false);
-      ctx.strokeStyle =
-        layer === 0
-          ? `hsla(${hotHue}, 100%, 86%, ${0.58 + layerCascade * 0.34})`
-          : `hsla(${hotHue}, 100%, 72%, ${0.4 + layerCascade * 0.26})`;
-      ctx.lineWidth = (layer === 0 ? 2.5 : 1.75) + layerCascade * 0.9;
-      ctx.stroke();
+      // White-hot ember head
+      ctx.fillStyle = `hsla(${coreHue}, 100%, ${Math.min(98, emberLight + 14)}%, ${emberAlpha})`;
+      ctx.beginPath();
+      ctx.arc(e.x, e.y, Math.max(0.8, e.size * cool * 0.85), 0, Math.PI * 2);
+      ctx.fill();
     }
 
     ctx.restore();
@@ -2388,7 +3565,7 @@ export class RetroVisualizerRenderer {
       ? 0.982 - this.smoothBass * 0.016 - this.zoomKick * 0.014
       : 1.022 + this.smoothBass * 0.032 + this.zoomKick * 0.024 + Math.max(0, spring) * 0.014;
     const rot = this.spinDir * (0.013 + this.smoothMid * 0.016 + this.snarePunch * 0.01) * Math.sin(this.scenePhase * 0.55 + 0.6);
-    this.applyLiquidFeedback(ctx, w, h, zoom, rot, 0, 0, 0.74, reducedMotion, cx, cy, 0.5);
+    this.applyLiquidFeedback(ctx, w, h, zoom, rot, 0, 0, 0.76, reducedMotion, cx, cy, 0.48);
 
     // Smooth symmetrical light arcs (6 <-> 8 folds) with dynamic bloom & curl choreography
     const folds = Math.max(6, Math.min(8, Math.round(this.symmetrySmooth) + 2));
@@ -2454,78 +3631,196 @@ export class RetroVisualizerRenderer {
   }
 
   /**
-   * Plenoptic: Starlight (Clean Centered Cosmic Warp Flight & Soft Nebula Glow)
+   * Night Sky (Deep Astronomical Starfield — Pure Twinkling Stars, Milky Way Dust & Diamond Starlight)
+   * Zero warp lines: 520 multi-magnitude stars gently wheeling across a pitch-dark sky,
+   * twinkling and blooming in crisp diamond flares directly to the bass, melodies, and treble.
    */
   private renderPlenoptic(
     ctx: CanvasRenderingContext2D,
     w: number,
     h: number,
     frame: AudioFrame,
-    _sens: number,
+    sens: number,
     reducedMotion: boolean,
   ): void {
-    ctx.fillStyle = `rgba(0, 1, 6, ${0.26 - Math.min(0.05, this.beatPunch * 0.04)})`;
-    ctx.fillRect(0, 0, w, h);
-
     const cx = w * 0.5;
     const cy = h * 0.5;
-    const minDim = Math.min(w, h);
     const maxDim = Math.max(w, h);
-    const spring = this.breathPulse;
-    const speed = reducedMotion
-      ? 0.0025
-      : 0.0065 +
-        this.smoothBass * 0.024 +
-        this.beatPunch * 0.022 +
-        Math.max(0, spring) * 0.018 +
-        frame.beat * 0.009;
+    const bass = Math.min(1.4, this.smoothBass * sens);
+    const mid = Math.min(1.4, this.smoothMid * sens);
+    const treble = Math.min(1.4, this.smoothTreble * sens);
+    const kick = this.beatPunch;
+    const snare = this.snarePunch;
+    const trebSurge = Math.max(0, this.bcRel[2] - 1.05);
+    const bassSurge = Math.max(0, this.bcRel[0] - 1.04);
+    const customMode = this.colorSpec.mode !== 'cycle';
+    const themeHue = this.colorSpec.baseHue;
+
+    // 1. Crisp deep-night astronomical sky backdrop (zero residual streak trails)
+    const skyGrad = ctx.createLinearGradient(0, 0, 0, h);
+    skyGrad.addColorStop(0, '#010206');
+    skyGrad.addColorStop(0.65, '#02040b');
+    skyGrad.addColorStop(1, '#040814');
+    ctx.fillStyle = skyGrad;
+    ctx.fillRect(0, 0, w, h);
+
+    // 2. Subtle Milky Way starlight dust band diagonally across the night sky
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    ctx.translate(cx, cy);
+    ctx.rotate(-0.52 + Math.sin(this.scenePhase * 0.14) * 0.03);
+    const bandAlpha = 0.032 + mid * 0.028 + bass * 0.02 + kick * 0.018;
+    const mwHue = customMode ? themeHue : 222;
+    const mwGrad = ctx.createLinearGradient(0, -maxDim * 0.24, 0, maxDim * 0.24);
+    mwGrad.addColorStop(0, 'rgba(0, 0, 0, 0)');
+    mwGrad.addColorStop(0.32, `hsla(${mwHue}, 58%, 36%, ${bandAlpha * 0.45})`);
+    mwGrad.addColorStop(0.5, `hsla(${(mwHue + 18) % 360}, 62%, 52%, ${bandAlpha})`);
+    mwGrad.addColorStop(0.68, `hsla(${(mwHue + 34) % 360}, 54%, 34%, ${bandAlpha * 0.42})`);
+    mwGrad.addColorStop(1, 'rgba(0, 0, 0, 0)');
+    ctx.fillStyle = mwGrad;
+    ctx.fillRect(-maxDim * 0.85, -maxDim * 0.24, maxDim * 1.7, maxDim * 0.48);
+    ctx.restore();
+
+    // 3. Stately sidereal sky rotation (slow, smooth wheeling of real stars — zero lines)
+    const domeAngle = reducedMotion ? this.flowTime * 0.008 : this.flowTime * 0.022;
+    const cosRot = Math.cos(domeAngle);
+    const sinRot = Math.sin(domeAngle);
+    const skyScale = maxDim * 0.56;
+    const tNow = this.flowTime * 2.1;
 
     ctx.save();
     ctx.globalCompositeOperation = 'lighter';
-    ctx.lineCap = 'round';
 
-    // Centered luminous cosmic nebula focal glow breathing elastically with the beat
-    const coreR = minDim * (0.23 + this.smoothBass * 0.11 + this.smoothMid * 0.065 + spring * 0.055);
-    const ng = ctx.createRadialGradient(cx, cy, 0, cx, cy, coreR);
-    ng.addColorStop(0, `hsla(${this.getHue(20)}, 94%, 74%, ${0.26 + this.smoothBass * 0.2 + Math.max(0, spring) * 0.12})`);
-    ng.addColorStop(0.45, `hsla(${this.getHue(85)}, 88%, 48%, ${0.09 + this.smoothMid * 0.09})`);
-    ng.addColorStop(1, 'rgba(0, 0, 0, 0)');
-    ctx.fillStyle = ng;
-    ctx.beginPath();
-    ctx.arc(cx, cy, coreR, 0, Math.PI * 2);
-    ctx.fill();
+    for (let i = 0; i < this.stars.length; i++) {
+      const s = this.stars[i];
 
-    const swirlScale = 0.26 + (this.morphWeights[1] + this.morphWeights[3]) * 0.26 + this.smoothMid * 0.14;
-    for (const s of this.stars) {
-      const prevZ = s.z;
-      s.z -= speed;
-      if (s.z <= 0.035) {
-        s.x = (Math.random() - 0.5) * 2.3;
-        s.y = (Math.random() - 0.5) * 2.3;
-        s.z = 1.0;
-        continue;
+      // Rotate gently around the celestial dome center
+      const rx = s.x * cosRot - s.y * sinRot;
+      const ry = s.x * sinRot + s.y * cosRot;
+      const sx = cx + rx * skyScale;
+      const sy = cy + ry * skyScale;
+
+      if (sx < -40 || sx > w + 40 || sy < -40 || sy > h + 40) continue;
+
+      // Audio reactivity: each star responds subtly to its own frequency band + global twinkle
+      const bandVal = sampleSmoothBand(frame.freqData, s.bandPos, sens, 130);
+      const twinkleWave = 0.5 + 0.5 * Math.sin(tNow * s.twinkleSpeed + s.curve);
+      const scintillation =
+        0.52 +
+        twinkleWave * 0.48 +
+        (s.tier === 0 ? treble * 0.35 + trebSurge * 0.3 : s.tier === 1 ? bandVal * 0.55 + snare * 0.22 : bandVal * 0.65 + kick * 0.55 + bassSurge * 0.35);
+
+      const alpha = Math.min(1, s.z * scintillation);
+
+      // Authentic astronomical star color temperatures (or harmonious user-chosen theme tint)
+      let starHue: number;
+      let starSat: number;
+      let starLight: number;
+      if (!customMode) {
+        if (s.hueOffset < 0.34) {
+          // Blue-white O/B star (Rigel / Spica)
+          starHue = 208 + s.hueOffset * 32;
+          starSat = 78;
+          starLight = 86;
+        } else if (s.hueOffset < 0.72) {
+          // Pure crisp diamond white star (Vega / Sirius)
+          starHue = 215;
+          starSat = 18;
+          starLight = 96;
+        } else if (s.hueOffset < 0.9) {
+          // Soft champagne gold star (Capella)
+          starHue = 42;
+          starSat = 72;
+          starLight = 88;
+        } else {
+          // Warm amber giant star (Betelgeuse / Antares)
+          starHue = 24;
+          starSat = 84;
+          starLight = 78;
+        }
+      } else {
+        starHue = (themeHue + (s.hueOffset - 0.5) * 32 + 360) % 360;
+        starSat = s.tier === 2 ? 70 : 62;
+        starLight = s.tier === 2 ? 90 : 84;
       }
 
-      const swirl = (1 - s.z) * swirlScale * s.curve + Math.sin(this.scenePhase * 0.5) * 0.14 * (1 - s.z);
-      const cosS = Math.cos(swirl);
-      const sinS = Math.sin(swirl);
-      const rx = s.x * cosS - s.y * sinS;
-      const ry = s.x * sinS + s.y * cosS;
+      if (s.tier === 0) {
+        // Crisp pinpoint background star
+        const r = s.size * (0.85 + twinkleWave * 0.28 + bandVal * 0.35);
+        ctx.fillStyle = `hsla(${starHue}, ${starSat}%, ${starLight}%, ${alpha * 0.85})`;
+        ctx.beginPath();
+        ctx.arc(sx, sy, r, 0, Math.PI * 2);
+        ctx.fill();
+      } else if (s.tier === 1) {
+        // Medium bright star with soft astronomical halo & crisp white pinpoint center
+        const r = s.size * (0.9 + bandVal * 0.42 + kick * 0.2);
+        const haloR = r * (3.2 + bandVal * 1.8 + kick * 0.9);
+        const halo = ctx.createRadialGradient(sx, sy, 0, sx, sy, haloR);
+        halo.addColorStop(0, `hsla(${starHue}, ${Math.max(15, starSat - 25)}%, 97%, ${alpha * 0.82})`);
+        halo.addColorStop(0.32, `hsla(${starHue}, ${starSat}%, ${starLight}%, ${alpha * 0.36})`);
+        halo.addColorStop(1, 'rgba(0, 0, 0, 0)');
+        ctx.fillStyle = halo;
+        ctx.beginPath();
+        ctx.arc(sx, sy, haloR, 0, Math.PI * 2);
+        ctx.fill();
 
-      const sx = cx + (rx / s.z) * (w * 0.45);
-      const sy = cy + (ry / s.z) * (h * 0.45);
-      const px = cx + (s.x / prevZ) * (w * 0.45);
-      const py = cy + (s.y / prevZ) * (h * 0.45);
+        ctx.fillStyle = `rgba(255, 255, 255, ${Math.min(1, alpha * 0.96)})`;
+        ctx.beginPath();
+        ctx.arc(sx, sy, Math.max(0.9, r * 0.65), 0, Math.PI * 2);
+        ctx.fill();
+      } else {
+        // Hero 1st-magnitude star: soft corona + razor-sharp 4-point diamond diffraction spikes + white core
+        const pulse = 1 + bandVal * 0.65 + kick * 0.55 + bassSurge * 0.32;
+        const r = s.size * (0.85 + pulse * 0.25);
+        const haloR = r * (4.4 + pulse * 1.4);
 
-      const outerFade = Math.max(0.08, 1 - Math.hypot(sx - cx, sy - cy) / (maxDim * 0.5));
-      const alpha = Math.min(0.84, (1 - s.z) * 1.15) * outerFade;
-      const hue = this.getHue(s.hueOffset + (1 - s.z) * 58);
-      ctx.strokeStyle = `hsla(${hue}, 94%, 82%, ${alpha})`;
-      ctx.lineWidth = Math.max(1.0, (1 - s.z) * (2.2 + this.smoothTreble * 1.5 + this.beatPunch * 0.9));
-      ctx.beginPath();
-      ctx.moveTo(px, py);
-      ctx.lineTo(sx, sy);
-      ctx.stroke();
+        const halo = ctx.createRadialGradient(sx, sy, 0, sx, sy, haloR);
+        halo.addColorStop(0, `hsla(${starHue}, 25%, 99%, ${Math.min(1, alpha * 0.92)})`);
+        halo.addColorStop(0.26, `hsla(${starHue}, ${starSat}%, ${starLight}%, ${alpha * 0.45})`);
+        halo.addColorStop(0.6, `hsla(${starHue}, ${starSat}%, 60%, ${alpha * 0.14})`);
+        halo.addColorStop(1, 'rgba(0, 0, 0, 0)');
+        ctx.fillStyle = halo;
+        ctx.beginPath();
+        ctx.arc(sx, sy, haloR, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Crisp tapered 4-point diamond starlight flare (breathes & gleams with music)
+        const spikeLen = (7.5 + s.size * 3.8) * (0.72 + twinkleWave * 0.38 + bandVal * 0.48 + kick * 0.52);
+        const spikeW = Math.max(1.0, r * 0.48);
+
+        ctx.fillStyle = `hsla(${starHue}, ${Math.min(85, starSat)}%, 94%, ${Math.min(0.92, alpha * 0.86)})`;
+        ctx.beginPath();
+        ctx.moveTo(sx, sy - spikeLen);
+        ctx.quadraticCurveTo(sx + spikeW * 0.45, sy - spikeW * 0.45, sx + spikeLen, sy);
+        ctx.quadraticCurveTo(sx + spikeW * 0.45, sy + spikeW * 0.45, sx, sy + spikeLen);
+        ctx.quadraticCurveTo(sx - spikeW * 0.45, sy + spikeW * 0.45, sx - spikeLen, sy);
+        ctx.quadraticCurveTo(sx - spikeW * 0.45, sy - spikeW * 0.45, sx, sy - spikeLen);
+        ctx.closePath();
+        ctx.fill();
+
+        // Subtle secondary diagonal glint on strong treble / bass peaks
+        const diagLen = spikeLen * (0.36 + treble * 0.16 + kick * 0.14);
+        const diagW = spikeW * 0.55;
+        ctx.save();
+        ctx.translate(sx, sy);
+        ctx.rotate(Math.PI * 0.25);
+        ctx.fillStyle = `hsla(${starHue}, ${starSat}%, 92%, ${Math.min(0.65, alpha * 0.52)})`;
+        ctx.beginPath();
+        ctx.moveTo(0, -diagLen);
+        ctx.quadraticCurveTo(diagW * 0.4, -diagW * 0.4, diagLen, 0);
+        ctx.quadraticCurveTo(diagW * 0.4, diagW * 0.4, 0, diagLen);
+        ctx.quadraticCurveTo(-diagW * 0.4, diagW * 0.4, -diagLen, 0);
+        ctx.quadraticCurveTo(-diagW * 0.4, -diagW * 0.4, 0, -diagLen);
+        ctx.closePath();
+        ctx.fill();
+        ctx.restore();
+
+        // Pure diamond-white star nucleus
+        ctx.fillStyle = `rgba(255, 255, 255, ${Math.min(1, alpha)})`;
+        ctx.beginPath();
+        ctx.arc(sx, sy, Math.max(1.2, r * 0.72), 0, Math.PI * 2);
+        ctx.fill();
+      }
     }
 
     ctx.restore();
@@ -3063,6 +4358,7 @@ export class RetroVisualizerRenderer {
       cx,
       cy,
       0.48,
+      true,
     );
 
     // Whisper-soft background spiral texture — fades gently into darkness beyond the focal spiral arms
@@ -3514,6 +4810,7 @@ export class RetroVisualizerRenderer {
       cx,
       cy,
       0.48,
+      true,
     );
 
     // Whisper-soft isometric cube & pyramid background textures with smooth continuous zoom (no wrap snap)
@@ -3619,6 +4916,324 @@ export class RetroVisualizerRenderer {
       ctx.lineWidth = 1.9;
       ctx.stroke();
     }
+    ctx.restore();
+  }
+
+  /**
+   * Cosmic Eye (Living 3D Animated Eyeball)
+   * Pure pitch-black backdrop with a realistic 3D shaded eyeball that smoothly looks around
+   * with natural saccades, dilates its pupil and shimmers its iris to the music, and blinks
+   * with curved organic eyelids casting real shadows across the sclera.
+   */
+  private renderCosmicEye(
+    ctx: CanvasRenderingContext2D,
+    w: number,
+    h: number,
+    frame: AudioFrame,
+    sens: number,
+    reducedMotion: boolean,
+  ): void {
+    ctx.fillStyle = '#000000';
+    ctx.fillRect(0, 0, w, h);
+
+    const cx = w * 0.5;
+    const cy = h * 0.5;
+    const minDim = Math.min(w, h);
+    const spring = Math.max(-0.12, this.breathPulse);
+    const dyn = Math.min(1.5, 0.3 + this.smoothBass * 0.8 + Math.max(0, spring) * 0.55);
+
+    const irisHue =
+      this.colorSpec.mode === 'cycle'
+        ? (198 + Math.sin(this.flowTime * 0.28) * 32 + 360) % 360
+        : this.colorSpec.baseHue;
+
+    // 1. Update natural gaze saccades & micro-drift
+    if (!reducedMotion) {
+      this.eyeSaccadeTimer -= 1;
+      const beatGlance = this.snarePunch > 0.72 && this.eyeSaccadeTimer < 55;
+      if (this.eyeSaccadeTimer <= 0 || beatGlance) {
+        // 30% chance to return to direct eye contact at center, otherwise glance smoothly across the 3D sphere
+        if (Math.random() < 0.28) {
+          this.eyeTargetX = (Math.random() - 0.5) * 0.08;
+          this.eyeTargetY = (Math.random() - 0.5) * 0.06;
+        } else {
+          const ang = Math.random() * Math.PI * 2;
+          const dist = 0.22 + Math.random() * 0.32;
+          this.eyeTargetX = Math.cos(ang) * dist;
+          this.eyeTargetY = Math.sin(ang) * dist * 0.72;
+        }
+        this.eyeSaccadeTimer = 75 + Math.floor(Math.random() * 125);
+      }
+
+      // Fast saccade ease + tiny organic ocular fixation drift
+      const driftX = Math.sin(this.flowTime * 1.35) * 0.025;
+      const driftY = Math.cos(this.flowTime * 1.12) * 0.018;
+      this.eyeLookX += (this.eyeTargetX + driftX - this.eyeLookX) * 0.12;
+      this.eyeLookY += (this.eyeTargetY + driftY - this.eyeLookY) * 0.12;
+
+      // 2. Update realistic eyelid blinking state machine (fast close -> brief hold -> smooth open)
+      if (this.eyeBlinkStage === 'open') {
+        this.eyeBlinkTimer -= 1;
+        if (this.eyeBlinkTimer <= 0) {
+          this.eyeBlinkStage = 'closing';
+          this.eyeDoubleBlink = Math.random() < 0.22;
+        }
+      } else if (this.eyeBlinkStage === 'closing') {
+        this.eyeBlink = Math.min(1, this.eyeBlink + 0.18);
+        if (this.eyeBlink >= 1) {
+          this.eyeBlinkStage = 'hold';
+          this.eyeBlinkTimer = 2 + Math.floor(Math.random() * 3);
+        }
+      } else if (this.eyeBlinkStage === 'hold') {
+        this.eyeBlinkTimer -= 1;
+        if (this.eyeBlinkTimer <= 0) {
+          this.eyeBlinkStage = 'opening';
+        }
+      } else if (this.eyeBlinkStage === 'opening') {
+        this.eyeBlink = Math.max(0, this.eyeBlink - 0.115);
+        if (this.eyeBlink <= 0) {
+          this.eyeBlinkStage = 'open';
+          if (this.eyeDoubleBlink) {
+            this.eyeDoubleBlink = false;
+            this.eyeBlinkTimer = 10 + Math.floor(Math.random() * 8);
+          } else {
+            this.eyeBlinkTimer = 145 + Math.floor(Math.random() * 195);
+          }
+        }
+      }
+    } else {
+      this.eyeLookX *= 0.9;
+      this.eyeLookY *= 0.9;
+      this.eyeBlink = 0;
+    }
+
+    // Smooth ease-in-out curve for eyelid travel
+    const blinkT = this.eyeBlink * this.eyeBlink * (3 - 2 * this.eyeBlink);
+
+    // Centered 3D eyeball radius breathing gently with the bass
+    const eyeR = minDim * (0.285 + this.smoothBass * 0.022 + Math.max(0, spring) * 0.02);
+    const lidHalfW = eyeR * 1.18;
+
+    // Whisper-soft atmospheric aura directly behind the eye (fades cleanly to pure black)
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    const auraR = eyeR * 1.62;
+    const auraGrad = ctx.createRadialGradient(cx, cy, eyeR * 0.55, cx, cy, auraR);
+    auraGrad.addColorStop(0, `hsla(${irisHue}, 92%, 52%, ${(0.14 + dyn * 0.12) * (1 - blinkT * 0.65)})`);
+    auraGrad.addColorStop(0.55, `hsla(${irisHue}, 86%, 34%, ${(0.045 + dyn * 0.04) * (1 - blinkT * 0.65)})`);
+    auraGrad.addColorStop(1, 'rgba(0, 0, 0, 0)');
+    ctx.fillStyle = auraGrad;
+    ctx.beginPath();
+    ctx.arc(cx, cy, auraR, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
+    // Eyelid aperture curve geometry:
+    // Upper lid sweeps ~82% downward, lower lid lifts ~18% upward to meet at the natural closed crease
+    const lidMeetY = cy + eyeR * 0.18;
+    const openTopCtrlY = cy - eyeR * 1.44;
+    const openBotCtrlY = cy + eyeR * 1.44;
+    const closedCtrlY = lidMeetY + eyeR * 0.22;
+
+    const topCtrlY = openTopCtrlY + (closedCtrlY - openTopCtrlY) * blinkT;
+    const botCtrlY = openBotCtrlY + (closedCtrlY - openBotCtrlY) * blinkT;
+    const cornerY = cy + eyeR * 0.06 * blinkT;
+
+    const traceAperturePath = () => {
+      ctx.beginPath();
+      ctx.moveTo(cx - lidHalfW, cornerY);
+      ctx.quadraticCurveTo(cx, topCtrlY, cx + lidHalfW, cornerY);
+      ctx.quadraticCurveTo(cx, botCtrlY, cx - lidHalfW, cornerY);
+      ctx.closePath();
+    };
+
+    // 3. Draw the 3D shaded eyeball, iris, and pupil clipped cleanly inside the blinking eyelids
+    if (blinkT < 0.992) {
+      ctx.save();
+      traceAperturePath();
+      ctx.clip();
+
+      // Also clip to the 3D eyeball sphere silhouette so sclera edges are razor-clean
+      ctx.beginPath();
+      ctx.arc(cx, cy, eyeR, 0, Math.PI * 2);
+      ctx.clip();
+
+      // 3D Spherical Sclera shading (soft studio light from upper-right, velvety shadow on lower-left)
+      const scleraGrad = ctx.createRadialGradient(
+        cx + eyeR * 0.28,
+        cy - eyeR * 0.24,
+        eyeR * 0.06,
+        cx - eyeR * 0.04,
+        cy + eyeR * 0.04,
+        eyeR * 1.06,
+      );
+      scleraGrad.addColorStop(0, '#f7f9fc');
+      scleraGrad.addColorStop(0.42, '#d8dfe9');
+      scleraGrad.addColorStop(0.76, '#7a8494');
+      scleraGrad.addColorStop(0.94, '#242a35');
+      scleraGrad.addColorStop(1, '#080a0f');
+      ctx.fillStyle = scleraGrad;
+      ctx.fillRect(cx - eyeR - 2, cy - eyeR - 2, eyeR * 2 + 4, eyeR * 2 + 4);
+
+      // Subtle warm organic sclera tint near the outer corners
+      const cornerTint = ctx.createRadialGradient(cx, cy, eyeR * 0.62, cx, cy, eyeR);
+      cornerTint.addColorStop(0, 'rgba(0, 0, 0, 0)');
+      cornerTint.addColorStop(0.82, 'rgba(130, 82, 92, 0.08)');
+      cornerTint.addColorStop(1, 'rgba(6, 8, 14, 0.52)');
+      ctx.fillStyle = cornerTint;
+      ctx.fillRect(cx - eyeR, cy - eyeR, eyeR * 2, eyeR * 2);
+
+      // 3D Sphere Projection for Iris & Pupil based on current gaze (eyeLookX, eyeLookY)
+      const lookMag = Math.min(0.62, Math.hypot(this.eyeLookX, this.eyeLookY));
+      const lookAng = Math.atan2(this.eyeLookY, this.eyeLookX);
+      const irisCx = cx + this.eyeLookX * eyeR * 0.78;
+      const irisCy = cy + this.eyeLookY * eyeR * 0.78;
+      const foreshorten = Math.sqrt(Math.max(0.46, 1 - lookMag * lookMag * 0.85));
+      const irisR = eyeR * (0.42 + this.smoothMid * 0.025);
+      const pupilR = irisR * (0.37 + this.smoothBass * 0.14 + Math.max(0, spring) * 0.16);
+
+      ctx.save();
+      ctx.translate(irisCx, irisCy);
+      ctx.rotate(lookAng);
+      ctx.scale(foreshorten, 1);
+      ctx.rotate(-lookAng);
+
+      // Soft recessed limbal shadow halo around the iris
+      const limbalHalo = ctx.createRadialGradient(0, 0, irisR * 0.75, 0, 0, irisR * 1.14);
+      limbalHalo.addColorStop(0, `hsla(${irisHue}, 75%, 18%, 0.72)`);
+      limbalHalo.addColorStop(0.7, `hsla(${irisHue}, 65%, 14%, 0.28)`);
+      limbalHalo.addColorStop(1, 'rgba(0, 0, 0, 0)');
+      ctx.fillStyle = limbalHalo;
+      ctx.beginPath();
+      ctx.arc(0, 0, irisR * 1.14, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Main vivid luminous iris body (inspired by the classic cyan-blue 3D eyeball, responsive to color picker)
+      const irisBody = ctx.createRadialGradient(
+        irisR * 0.12,
+        -irisR * 0.12,
+        pupilR * 0.65,
+        0,
+        0,
+        irisR,
+      );
+      irisBody.addColorStop(0, `hsla(${(irisHue + 18) % 360}, 95%, 74%, 1)`);
+      irisBody.addColorStop(0.46, `hsla(${irisHue}, 92%, 52%, 1)`);
+      irisBody.addColorStop(0.84, `hsla(${(irisHue - 12 + 360) % 360}, 88%, 28%, 1)`);
+      irisBody.addColorStop(1, `hsla(${(irisHue - 18 + 360) % 360}, 82%, 11%, 1)`);
+      ctx.fillStyle = irisBody;
+      ctx.beginPath();
+      ctx.arc(0, 0, irisR, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Living radial iris fibers that shimmer gently with the frequency spectrum
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(0, 0, irisR * 0.96, 0, Math.PI * 2);
+      ctx.clip();
+      ctx.globalCompositeOperation = 'lighter';
+      const fiberCount = 48;
+      const fiberSpin = this.orbitAngleA * 0.08;
+      for (let i = 0; i < fiberCount; i++) {
+        const frac = i / fiberCount;
+        const ang = frac * Math.PI * 2 + fiberSpin;
+        const band = samplePeriodicBand(frame.freqData, frac, sens, 110);
+        const rIn = pupilR * (1.02 + (i % 3) * 0.06);
+        const rOut = irisR * (0.72 + (i % 2) * 0.18 + band * 0.12);
+        const fiberHue = (irisHue + (i % 2 === 0 ? 16 : -10) + 360) % 360;
+        ctx.strokeStyle = `hsla(${fiberHue}, 96%, 72%, ${(0.12 + band * 0.24 + this.smoothTreble * 0.1).toFixed(3)})`;
+        ctx.lineWidth = 1.1 + band * 1.4;
+        ctx.beginPath();
+        ctx.moveTo(Math.cos(ang) * rIn, Math.sin(ang) * rIn);
+        ctx.lineTo(Math.cos(ang) * rOut, Math.sin(ang) * rOut);
+        ctx.stroke();
+      }
+
+      // Subtle inner collarette ring around the pupil
+      ctx.strokeStyle = `hsla(${(irisHue + 28) % 360}, 100%, 84%, ${(0.24 + dyn * 0.22).toFixed(3)})`;
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.arc(0, 0, pupilR * 1.24, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+
+      // Deep velvety black dilating pupil
+      const pupilGrad = ctx.createRadialGradient(0, 0, pupilR * 0.55, 0, 0, pupilR * 1.12);
+      pupilGrad.addColorStop(0, '#000000');
+      pupilGrad.addColorStop(0.84, '#020409');
+      pupilGrad.addColorStop(1, 'rgba(0, 0, 0, 0)');
+      ctx.fillStyle = pupilGrad;
+      ctx.beginPath();
+      ctx.arc(0, 0, pupilR * 1.12, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Glossy corneal light reflection (offset slightly toward light source, independent of iris fibers)
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.72)';
+      ctx.beginPath();
+      ctx.ellipse(
+        irisR * 0.34,
+        -irisR * 0.32,
+        irisR * 0.15,
+        irisR * 0.095,
+        -0.55,
+        0,
+        Math.PI * 2,
+      );
+      ctx.fill();
+
+      ctx.fillStyle = 'rgba(220, 245, 255, 0.35)';
+      ctx.beginPath();
+      ctx.arc(-irisR * 0.26, irisR * 0.3, irisR * 0.055, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.restore(); // end iris 3D projection
+
+      // Realistic soft shadow cast by the upper eyelid onto the sclera & iris (tracks the blink!)
+      const lidEdgeY = (cornerY + topCtrlY) * 0.5;
+      const shadowDepth = eyeR * (0.28 + blinkT * 0.34);
+      const lidShadow = ctx.createLinearGradient(cx, lidEdgeY - eyeR * 0.08, cx, lidEdgeY + shadowDepth);
+      lidShadow.addColorStop(0, 'rgba(0, 0, 0, 0.78)');
+      lidShadow.addColorStop(0.55, 'rgba(0, 0, 0, 0.26)');
+      lidShadow.addColorStop(1, 'rgba(0, 0, 0, 0)');
+      ctx.fillStyle = lidShadow;
+      ctx.fillRect(cx - eyeR - 4, cy - eyeR - 4, eyeR * 2 + 8, eyeR * 2 + 8);
+
+      ctx.restore(); // end eyelid & eyeball clip
+    }
+
+    // 4. Sleek luminous eyelid rim lines (shows clean closed-lid arc during blink)
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    ctx.lineCap = 'round';
+    const lidGlowAlpha = 0.24 + dyn * 0.2 + blinkT * 0.26;
+    const lidCoreAlpha = 0.42 + dyn * 0.26 + blinkT * 0.3;
+
+    // Upper eyelid curve
+    ctx.beginPath();
+    ctx.moveTo(cx - lidHalfW, cornerY);
+    ctx.quadraticCurveTo(cx, topCtrlY, cx + lidHalfW, cornerY);
+    ctx.strokeStyle = `hsla(${irisHue}, 92%, 62%, ${lidGlowAlpha.toFixed(3)})`;
+    ctx.lineWidth = 6.5 + this.smoothBass * 3.5;
+    ctx.stroke();
+
+    ctx.strokeStyle = `hsla(${(irisHue + 18) % 360}, 100%, 88%, ${lidCoreAlpha.toFixed(3)})`;
+    ctx.lineWidth = 1.65 + blinkT * 0.75;
+    ctx.stroke();
+
+    // Lower eyelid curve (subtle when open, merges cleanly into the closed crease on blink)
+    if (blinkT < 0.94) {
+      ctx.beginPath();
+      ctx.moveTo(cx - lidHalfW, cornerY);
+      ctx.quadraticCurveTo(cx, botCtrlY, cx + lidHalfW, cornerY);
+      ctx.strokeStyle = `hsla(${irisHue}, 88%, 56%, ${(lidGlowAlpha * 0.55 * (1 - blinkT)).toFixed(3)})`;
+      ctx.lineWidth = 4.2;
+      ctx.stroke();
+
+      ctx.strokeStyle = `hsla(${(irisHue + 18) % 360}, 95%, 84%, ${(lidCoreAlpha * 0.5 * (1 - blinkT)).toFixed(3)})`;
+      ctx.lineWidth = 1.15;
+      ctx.stroke();
+    }
+
     ctx.restore();
   }
 }

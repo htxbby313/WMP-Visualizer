@@ -7,7 +7,6 @@ import {
   Disc3,
   ExternalLink,
   Link2,
-  Mic,
   MonitorSpeaker,
   Pause,
   Play,
@@ -47,7 +46,6 @@ interface PlatformHubProps {
   spotifyWebPlayerReady?: boolean;
   inputKind: AudioInputKind;
   onStartTabCapture: () => void;
-  onStartMicCapture: () => void;
   onStopCapture: () => void;
   onConnectOAuth: (provider: 'spotify' | 'soundcloud') => void;
   onDisconnectOAuth: (provider: 'spotify' | 'soundcloud') => void;
@@ -75,7 +73,6 @@ export function PlatformHub({
   spotifyWebPlayerReady = false,
   inputKind,
   onStartTabCapture,
-  onStartMicCapture,
   onStopCapture,
   onConnectOAuth,
   onDisconnectOAuth,
@@ -248,7 +245,7 @@ export function PlatformHub({
     }
   };
 
-  const isCapturing = inputKind === 'tab-capture' || inputKind === 'mic-capture';
+  const isCapturing = inputKind === 'tab-capture';
 
   // Apple Music Live Search Tab
   if (activeTab === 'catalog') {
@@ -393,15 +390,15 @@ export function PlatformHub({
 
   return (
     <div className="max-w-4xl mx-auto w-full space-y-5">
-      {/* 1. Primary Simple Action: Listen from Any Music App */}
+      {/* 1. Primary Required Input: Capture Live Audio from Any Music App */}
       <section className={`border ${skin.chassisBorder} ${skin.panelBg} rounded-lg p-6`}>
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-5">
           <div className="space-y-1.5">
             <h2 className="font-display text-xl font-bold text-white">
-              Listen from Any Music App
+              Capture Live Audio (Required for Live Sync)
             </h2>
             <p className="text-sm text-slate-300 max-w-xl">
-              Play your music in another tab and connect it in one click. Works with Spotify, Apple Music, SoundCloud, YouTube Music, Tidal, Amazon Music, and Bandcamp.
+              Select your browser tab or system audio so the visualizer reacts directly to every real beat, vocal, and instrument from Spotify, Apple Music, SoundCloud, YouTube, or Discord.
             </p>
           </div>
 
@@ -412,27 +409,17 @@ export function PlatformHub({
                 onClick={onStopCapture}
                 className="min-h-[44px] px-5 py-2.5 text-sm font-semibold rounded-sm bg-red-600 hover:bg-red-500 text-white cursor-pointer whitespace-nowrap"
               >
-                Stop Listening
+                Stop Capture
               </button>
             ) : (
-              <>
-                <button
-                  type="button"
-                  onClick={onStartTabCapture}
-                  className={`min-h-[44px] inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold rounded-sm cursor-pointer whitespace-nowrap ${skin.accentBgClass}`}
-                >
-                  <MonitorSpeaker className="w-4 h-4" />
-                  <span>Listen to Browser Tab</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={onStartMicCapture}
-                  className={`min-h-[44px] inline-flex items-center gap-2 px-4 py-2.5 text-sm font-medium rounded-sm cursor-pointer whitespace-nowrap ${skin.buttonBg} ${skin.buttonText} bevel-btn`}
-                >
-                  <Mic className="w-4 h-4" />
-                  <span>Use Microphone</span>
-                </button>
-              </>
+              <button
+                type="button"
+                onClick={onStartTabCapture}
+                className={`min-h-[44px] inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold rounded-sm cursor-pointer whitespace-nowrap ${skin.accentBgClass}`}
+              >
+                <MonitorSpeaker className="w-4 h-4" />
+                <span>Capture Live Audio</span>
+              </button>
             )}
           </div>
         </div>

@@ -1,6 +1,6 @@
 {
   "name": "PulseAmp",
   "description": "A 90s and 2000s retro media player and real-time audio visualizer connecting Spotify, Apple Music, SoundCloud, and any live music platform.",
-  "requestFramePermissions": ["microphone"],
+  "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

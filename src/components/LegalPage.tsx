@@ -69,14 +69,31 @@ export function LegalPage({ doc, skin, onSwitchDoc, onBack }: LegalPageProps) {
             <h2 className="text-base font-semibold text-white">2. Description of the Service</h2>
             <p>
               WMP Visualizer is a real-time browser audio visualizer and media player interface. It supports built-in
-              synthesized demo tracks, local audio files loaded on your device, live browser tab or microphone audio
-              analysis, optional playback control and metadata display for connected music services, and real-time
-              shared visualizer rooms in Discord or on the web.
+              audio tracks, local audio files loaded on your device, live browser tab or system audio analysis,
+              automatic playback sync and metadata display for connected music services, and real-time shared
+              visualizer rooms in Discord or on the web.
             </p>
           </section>
 
           <section className="space-y-2">
-            <h2 className="text-base font-semibold text-white">3. Third-Party Platforms &amp; Content</h2>
+            <h2 className="text-base font-semibold text-white">3. Live Audio Capture &amp; Streaming Notice</h2>
+            <p>
+              Visualizers react automatically whenever you play a song—using direct real-time frequency analysis for
+              local files, previews, built-in tracks, and live captured audio, and tempo/energy sync for connected
+              remote streaming players.
+            </p>
+            <p>
+              Because third-party streaming services such as Spotify do not expose raw PCM audio streams to web
+              visualizers for DRM and licensing reasons, you can optionally click{' '}
+              <strong className="text-slate-200">Capture Live Audio</strong> to share your music browser tab or system
+              audio for direct beat-by-beat, vocal, and instrument frequency reactivity. WMP Visualizer never accesses
+              or listens to your microphone, and captured audio is analyzed strictly inside your browser without being
+              recorded, uploaded, or stored.
+            </p>
+          </section>
+
+          <section className="space-y-2">
+            <h2 className="text-base font-semibold text-white">4. Third-Party Platforms &amp; Content</h2>
             <p>
               WMP Visualizer integrates with third-party platforms including Discord, Spotify, Apple Music, SoundCloud,
               and other music links you paste. WMP Visualizer is an independent application and is not affiliated with,
@@ -90,7 +107,7 @@ export function LegalPage({ doc, skin, onSwitchDoc, onBack }: LegalPageProps) {
           </section>
 
           <section className="space-y-2">
-            <h2 className="text-base font-semibold text-white">4. Acceptable Use</h2>
+            <h2 className="text-base font-semibold text-white">5. Acceptable Use</h2>
             <p>You agree not to:</p>
             <ul className="list-disc list-inside space-y-1 text-slate-400">
               <li>Abuse, flood, disrupt, or attempt to gain unauthorized access to our servers or live sync rooms.</li>
@@ -100,7 +117,7 @@ export function LegalPage({ doc, skin, onSwitchDoc, onBack }: LegalPageProps) {
           </section>
 
           <section className="space-y-2">
-            <h2 className="text-base font-semibold text-white">5. Photosensitivity Notice</h2>
+            <h2 className="text-base font-semibold text-white">6. Photosensitivity Notice</h2>
             <p>
               WMP Visualizer renders dynamic, audio-reactive light patterns and motion. If you are sensitive to flashing
               lights or rapid motion, enable your operating system&apos;s &ldquo;Reduce Motion&rdquo; accessibility
@@ -109,7 +126,7 @@ export function LegalPage({ doc, skin, onSwitchDoc, onBack }: LegalPageProps) {
           </section>
 
           <section className="space-y-2">
-            <h2 className="text-base font-semibold text-white">6. Disclaimer &amp; Limitation of Liability</h2>
+            <h2 className="text-base font-semibold text-white">7. Disclaimer &amp; Limitation of Liability</h2>
             <p>
               WMP Visualizer is provided &ldquo;as is&rdquo; and &ldquo;as available&rdquo; without warranties of any
               kind, express or implied. To the fullest extent permitted by law, the operators of WMP Visualizer are not
@@ -119,7 +136,7 @@ export function LegalPage({ doc, skin, onSwitchDoc, onBack }: LegalPageProps) {
           </section>
 
           <section className="space-y-2">
-            <h2 className="text-base font-semibold text-white">7. Changes to These Terms</h2>
+            <h2 className="text-base font-semibold text-white">8. Changes to These Terms</h2>
             <p>
               We may update these Terms of Service as features evolve. Continued use of WMP Visualizer after updates are
               posted constitutes acceptance of the revised terms.
@@ -144,9 +161,9 @@ export function LegalPage({ doc, skin, onSwitchDoc, onBack }: LegalPageProps) {
           <section className="space-y-2">
             <h2 className="text-base font-semibold text-white">2. Local Audio Processing</h2>
             <p>
-              All audio visualization for local music files, microphone input, and live browser tab audio happens
-              entirely inside your browser using the Web Audio API. Your audio files, microphone signal, and captured
-              tab audio are never recorded, transmitted to, or stored on our servers.
+              All audio visualization for local music files and live browser tab or system audio happens entirely inside
+              your browser using the Web Audio API. WMP Visualizer never accesses your microphone, and your audio files
+              or captured playback audio are never recorded, transmitted to, or stored on our servers.
             </p>
           </section>
 

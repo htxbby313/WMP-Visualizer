@@ -46,7 +46,12 @@ import type {
   VisualizerColorId,
   VisualizerMode,
 } from './types/player';
-import { SPOTIFY_PREMIUM_UPGRADE_MESSAGE, SPOTIFY_PREMIUM_URL } from './components/SpotifyBrand';
+import {
+  SPOTIFY_PREMIUM_UPGRADE_MESSAGE,
+  SPOTIFY_PREMIUM_URL,
+  SpotifyActionLink,
+  SpotifyFullLogo,
+} from './components/SpotifyBrand';
 
 type NavView = 'deck' | 'platforms' | 'discord' | 'catalog' | 'playlist' | 'terms' | 'privacy';
 type ActiveDrawer = 'none' | 'playlist' | 'eq' | 'settings' | 'commands';
@@ -67,6 +72,7 @@ interface SavedUiPrefs {
   visualizerColorId?: VisualizerColorId;
   customColorHex?: string;
   eqPresetId?: string;
+  starTunnelSpeed?: number;
 }
 
 function loadPrefs(): SavedUiPrefs {
@@ -97,6 +103,11 @@ export default function App() {
   );
   const [customColorHex, setCustomColorHex] = useState<string>(initialPrefs.customColorHex || '#38bdf8');
   const [sensitivity, setSensitivity] = useState(1.15);
+  const [starTunnelSpeed, setStarTunnelSpeed] = useState<number>(
+    typeof initialPrefs.starTunnelSpeed === 'number'
+      ? Math.max(0.2, Math.min(1.5, initialPrefs.starTunnelSpeed))
+      : 0.55,
+  );
   const [autoCycle, setAutoCycle] = useState(false);
 
   // Playlist & Playback State
@@ -517,12 +528,13 @@ export default function App() {
           visualizerColorId,
           customColorHex,
           eqPresetId: activeEqPresetId,
+          starTunnelSpeed,
         }),
       );
     } catch {
       // Ignore storage restrictions
     }
-  }, [skinId, visualizerMode, visualizerColorId, customColorHex, activeEqPresetId]);
+  }, [skinId, visualizerMode, visualizerColorId, customColorHex, activeEqPresetId, starTunnelSpeed]);
 
   const captureRefreshedSessionHeader = useCallback(
     (resp: Response) => {
@@ -535,25 +547,25 @@ export default function App() {
   );
 
   const applySpotifyNowPlayingToDeck = useCallback((np: SpotifyNowPlaying, force = false) => {
+    const activeInput = inputKindRef.current;
+    const isLiveCapturing = activeInput === 'tab-capture';
+
     if (!np.active || !np.track) {
-      if (inputKindRef.current === 'spotify-sync' && spotifyExternalSyncRef.current && isPlayingRef.current) {
+      if (activeInput === 'spotify-sync' && spotifyExternalSyncRef.current && isPlayingRef.current) {
         setIsPlaying(false);
       }
       return;
     }
 
-    // Do not interrupt live tab/mic capture or an actively playing local/synth/Apple preview track unless forced
-    const activeInput = inputKindRef.current;
+    // Do not interrupt an actively playing local file, Apple preview, or synth track unless forced
     const isLocallyPlayingOther =
-      activeInput === 'tab-capture' ||
-      activeInput === 'mic-capture' ||
-      (isPlayingRef.current && activeInput !== 'spotify-sync');
+      !isLiveCapturing && isPlayingRef.current && activeInput !== 'spotify-sync';
     if (!force && isLocallyPlayingOther) {
       return;
     }
 
-    // If paused on an idle demo track and Spotify is also paused, wait until Spotify plays (unless forced)
-    if (!force && !np.isPlaying && activeInput !== 'spotify-sync') {
+    // If paused on an idle demo track and Spotify is also paused, wait until Spotify plays (unless forced or already capturing)
+    if (!force && !isLiveCapturing && !np.isPlaying && activeInput !== 'spotify-sync') {
       return;
     }
 
@@ -571,7 +583,10 @@ export default function App() {
       setSpotifyRestrictions(np.restrictions);
     }
 
-    if (np.isPlaying) {
+    if (isLiveCapturing) {
+      // Keep real live audio capture running uninterrupted while syncing live Spotify song info & controls
+      setIsPlaying(np.isPlaying);
+    } else if (np.isPlaying) {
       if (activeInput !== 'spotify-sync' || isTrackChanged) {
         audioEngine.stopAllPlayback();
       }
@@ -903,9 +918,12 @@ export default function App() {
           if (requestId !== playRequestIdRef.current) return;
           if (resp.ok) {
             spotifyExternalSyncRef.current = !useWebDevice;
-            audioEngine.stopAllPlayback();
-            audioEngine.setSpotifySyncPulse(true, track.bpm ?? 120, 0.76, 0.7);
-            setInputKind('spotify-sync');
+            const alreadyCapturing = inputKindRef.current === 'tab-capture';
+            if (!alreadyCapturing) {
+              audioEngine.stopAllPlayback();
+              audioEngine.setSpotifySyncPulse(true, track.bpm ?? 120, 0.76, 0.7);
+              setInputKind('spotify-sync');
+            }
             setIsPlaying(true);
             publishRoomUpdate({
               isPlaying: true,
@@ -1106,7 +1124,7 @@ export default function App() {
   const handleSkipSeconds = useCallback(
     (deltaSec: number) => {
       const targetSec = Math.max(0, Math.min(durationSec || 0, currentSecRef.current + deltaSec));
-      if (inputKindRef.current === 'spotify-sync') {
+      if (inputKindRef.current === 'spotify-sync' || currentTrackRef.current.platform === 'spotify') {
         if (spotifyExternalSyncRef.current) {
           void handleSpotifyControl('seek', Math.round(targetSec * 1000));
         } else if (spotifyDeviceIdRef.current) {
@@ -1121,7 +1139,10 @@ export default function App() {
   );
 
   const handleNext = useCallback(() => {
-    if (inputKindRef.current === 'spotify-sync' && spotifyExternalSyncRef.current) {
+    if (
+      (inputKindRef.current === 'spotify-sync' || currentTrackRef.current.platform === 'spotify') &&
+      spotifyExternalSyncRef.current
+    ) {
       void handleSpotifyControl('next');
       return;
     }
@@ -1148,7 +1169,10 @@ export default function App() {
   handleNextRef.current = handleNext;
 
   const handlePrev = useCallback(() => {
-    if (inputKindRef.current === 'spotify-sync' && spotifyExternalSyncRef.current) {
+    if (
+      (inputKindRef.current === 'spotify-sync' || currentTrackRef.current.platform === 'spotify') &&
+      spotifyExternalSyncRef.current
+    ) {
       void handleSpotifyControl('previous');
       return;
     }
@@ -1167,8 +1191,12 @@ export default function App() {
     audioEngine.setCallbacks({
       onEnded: () => handleNextRef.current(),
       onLiveCaptureEnded: () => {
-        setIsPlaying(false);
-        setInputKind('synth');
+        if (currentTrackRef.current.platform === 'spotify') {
+          setInputKind('spotify-sync');
+        } else {
+          setIsPlaying(false);
+          setInputKind('synth');
+        }
         notify('Live audio capture stopped.');
       },
     });
@@ -1177,10 +1205,14 @@ export default function App() {
   useEffect(() => {
     if (!isPlaying) return;
     const timer = window.setInterval(() => {
-      if (inputKind === 'spotify-sync' || inputKind === 'tab-capture' || inputKind === 'mic-capture') {
+      if (inputKind === 'spotify-sync' || inputKind === 'tab-capture') {
         setCurrentSec((prev) => {
           const next = prev + 0.25;
-          if (inputKind === 'spotify-sync' && durationSec > 0 && next >= durationSec) {
+          if (
+            (inputKind === 'spotify-sync' || currentTrackRef.current.platform === 'spotify') &&
+            durationSec > 0 &&
+            next >= durationSec
+          ) {
             if (spotifyExternalSyncRef.current) {
               // External Spotify app handles its own queue; trigger an immediate sync check
               window.setTimeout(() => void refreshSpotifyNowPlaying(undefined, true), 300);
@@ -1206,46 +1238,34 @@ export default function App() {
   const handleStartTabCapture = async () => {
     const res = await audioEngine.startTabAudioCapture();
     if (!res.ok) {
-      notify(res.error || 'Tab audio capture did not start.');
+      notify(res.error || 'System/tab audio capture did not start.');
       return;
     }
     setInputKind('tab-capture');
     setIsPlaying(true);
-    setCurrentTrack({
-      id: 'live-tab-capture',
-      title: res.label || 'Browser Tab Live Audio',
-      artist: 'Live Platform Audio',
-      durationSec: 0,
-      platform: 'live-capture',
-    });
-    setNavView('deck');
-    notify('Capturing live tab audio from your music platform.');
-  };
-
-  const handleStartMicCapture = async () => {
-    const res = await audioEngine.startMicCapture();
-    if (!res.ok) {
-      notify(res.error || 'Microphone capture did not start.');
-      return;
+    // Preserve active Spotify track metadata so song info & controls stay synced while visualizing live audio
+    if (currentTrackRef.current.platform !== 'spotify') {
+      setCurrentTrack({
+        id: 'live-tab-capture',
+        title: res.label || 'System / Browser Tab Audio',
+        artist: 'Live Audio Input',
+        durationSec: 0,
+        platform: 'live-capture',
+      });
     }
-    setInputKind('mic-capture');
-    setIsPlaying(true);
-    setCurrentTrack({
-      id: 'live-mic-capture',
-      title: res.label || 'Microphone / Line-In Input',
-      artist: 'Live External Audio',
-      durationSec: 0,
-      platform: 'live-capture',
-    });
     setNavView('deck');
-    notify('Microphone / Line-In active.');
+    notify('Live audio capture active — visualizer is now reacting directly to your music.');
   };
 
   const handleStopCapture = () => {
     audioEngine.stopLiveCapture();
-    setIsPlaying(false);
-    setInputKind('synth');
-    setCurrentTrack(playlist[0] ?? BUILTIN_SYNTH_TRACKS[0]);
+    if (currentTrackRef.current.platform === 'spotify') {
+      setInputKind('spotify-sync');
+    } else {
+      setIsPlaying(false);
+      setInputKind('synth');
+      setCurrentTrack(playlist[0] ?? BUILTIN_SYNTH_TRACKS[0]);
+    }
     notify('Live audio capture stopped.');
   };
 
@@ -1321,20 +1341,17 @@ export default function App() {
   const handleSyncSpotifyVisualizer = async () => {
     const np = (await refreshSpotifyNowPlaying(undefined, false)) ?? spotifyNowPlaying;
     if (!np?.active || !np.track) {
-      notify('No active Spotify track detected. Start playing on Spotify — WMP Visualizer will sync automatically.');
+      notify('No active Spotify track detected. Start playing on Spotify — WMP Visualizer will react automatically.');
       return;
     }
     applySpotifyNowPlayingToDeck(np, true);
     setNavView('deck');
-    notify(`Synced visualizer to Spotify (${Math.round(np.audioFeatures?.tempo ?? 120)} BPM).`);
+    notify(`Synced visualizer to "${np.track.title}".`);
   };
 
   const handleTogglePlay = async () => {
-    if (inputKind === 'tab-capture' || inputKind === 'mic-capture') {
-      handleStopCapture();
-      return;
-    }
-    if (inputKind === 'spotify-sync') {
+    const isSpotifyActive = inputKind === 'spotify-sync' || currentTrack.platform === 'spotify';
+    if (isSpotifyActive) {
       if (spotifyExternalSyncRef.current) {
         const next = !isPlaying;
         setIsPlaying(next);
@@ -1349,6 +1366,10 @@ export default function App() {
         publishRoomUpdate({ isPlaying: next });
         return;
       }
+    }
+    if (inputKind === 'tab-capture') {
+      handleStopCapture();
+      return;
     }
     if (!isPlaying && currentSec === 0 && currentTrack.platform === 'synth' && currentTrack.synthPresetId) {
       audioEngine.playSynth(currentTrack.synthPresetId, currentTrack.durationSec);
@@ -1372,7 +1393,7 @@ export default function App() {
     setIsPlaying(false);
     setCurrentSec(0);
     publishRoomUpdate({ isPlaying: false });
-    if (inputKind === 'tab-capture' || inputKind === 'mic-capture' || inputKind === 'spotify-sync') {
+    if (inputKind === 'tab-capture' || inputKind === 'spotify-sync') {
       setInputKind('synth');
       setCurrentTrack(playlist[0] ?? BUILTIN_SYNTH_TRACKS[0]);
     }
@@ -1501,7 +1522,7 @@ export default function App() {
     }
   }, [currentTrack, isPlaying, handlePrev, handleNext]);
 
-  const isCapturing = inputKind === 'tab-capture' || inputKind === 'mic-capture';
+  const isCapturing = inputKind === 'tab-capture';
 
   const spotifyCanSeek =
     inputKind !== 'spotify-sync' ||
@@ -1532,7 +1553,7 @@ export default function App() {
       onPrev={handlePrev}
       onNext={handleNext}
       onSeek={(sec) => {
-        if (inputKind === 'spotify-sync') {
+        if (inputKind === 'spotify-sync' || currentTrack.platform === 'spotify') {
           if (spotifyRestrictions.seeking || !spotifyCanSeek) {
             notify(SPOTIFY_PREMIUM_UPGRADE_MESSAGE);
             return;
@@ -1562,6 +1583,8 @@ export default function App() {
       onToggleShuffle={() => setShuffle((prev) => !prev)}
       onToggleRepeat={() => setRepeat((prev) => !prev)}
       onToggleDrawer={handleToggleDrawer}
+      onStartTabCapture={() => void handleStartTabCapture()}
+      onStopCapture={handleStopCapture}
     />
   );
 
@@ -1791,6 +1814,26 @@ export default function App() {
               {autoCycle ? 'Auto-Cycle On' : 'Auto-Cycle Off'}
             </button>
           </div>
+
+          {visualizerMode === 'starfield-tunnel' && (
+            <div className="flex items-center justify-between gap-4 pt-1">
+              <label className="flex items-center gap-3 text-xs text-slate-300 flex-1">
+                <span className="whitespace-nowrap">Star Tunnel Speed</span>
+                <input
+                  type="range"
+                  min="0.2"
+                  max="1.5"
+                  step="0.05"
+                  value={starTunnelSpeed}
+                  onChange={(e) => setStarTunnelSpeed(Number(e.target.value))}
+                  className="retro-slider flex-1"
+                />
+                <span className="tabular-nums text-slate-300 w-10 text-right">
+                  {starTunnelSpeed.toFixed(2)}x
+                </span>
+              </label>
+            </div>
+          )}
         </div>
       </div>
     </section>
@@ -1811,16 +1854,19 @@ export default function App() {
           trackTitle={currentTrack.title}
           trackArtist={currentTrack.artist}
           platformLabel={getPlatformLabel(currentTrack.platform)}
-          isSpotifyTrack={currentTrack.platform === 'spotify'}
-          spotifyExternalUrl={currentTrack.externalUrl}
+          inputKind={inputKind}
+          isCapturing={isCapturing}
           isPlaying={isPlaying}
           sensitivity={sensitivity}
+          starTunnelSpeed={starTunnelSpeed}
+          onStarTunnelSpeedChange={setStarTunnelSpeed}
           autoCycle={autoCycle}
           discordScreenMode
           isPip={discordSession.isPip}
           roomLabel={stageRoomLabel}
           participantCount={roomParticipants.length}
           onExitDiscordPreview={discordPreviewMode && !discordSession.inDiscord ? () => setDiscordPreviewMode(false) : undefined}
+          onStartTabCapture={() => void handleStartTabCapture()}
           onQuickStartDemo={() => void playTrack(currentTrack)}
         >
           {/* Floating VC Drawer Tray directly above the beveled ribbon (only when user opens V!, Queue, EQ, or Paint Tray) */}
@@ -1923,26 +1969,32 @@ export default function App() {
             })}
           </nav>
 
-          <div className="shrink-0 flex items-center">
+          <div className="shrink-0 flex items-center gap-2">
             {isCapturing ? (
-              <button
-                type="button"
-                onClick={handleStopCapture}
-                className="min-h-[40px] md:min-h-0 px-4 py-2 text-xs font-semibold rounded-sm bg-red-600 hover:bg-red-500 text-white whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                Stop Capture
-              </button>
+              <>
+                <span className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-sm bg-emerald-500/15 border border-emerald-400/30 text-[11px] font-semibold text-emerald-300 whitespace-nowrap">
+                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                  <span>Live Audio</span>
+                </span>
+                <button
+                  type="button"
+                  onClick={handleStopCapture}
+                  className="min-h-[38px] md:min-h-0 px-3.5 py-2 text-xs font-semibold rounded-sm bg-red-600 hover:bg-red-500 text-white whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  Stop Capture
+                </button>
+              </>
             ) : (
               <>
                 <button
                   type="button"
                   onClick={handleStartTabCapture}
-                  className={`hidden md:inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-sm whitespace-nowrap shrink-0 cursor-pointer ${skin.accentBgClass}`}
+                  className={`inline-flex items-center gap-2 px-3.5 sm:px-4 py-2 text-xs font-semibold rounded-sm whitespace-nowrap shrink-0 cursor-pointer ${skin.accentBgClass}`}
                 >
                   <MonitorSpeaker className="w-3.5 h-3.5" />
                   <span>Capture Live Audio</span>
                 </button>
-                <div className="md:hidden">
+                <div className="hidden sm:block md:hidden">
                   <PWAInstallButton
                     skin={skin}
                     compact
@@ -2001,13 +2053,16 @@ export default function App() {
                 trackTitle={currentTrack.title}
                 trackArtist={currentTrack.artist}
                 platformLabel={getPlatformLabel(currentTrack.platform)}
-                isSpotifyTrack={currentTrack.platform === 'spotify'}
-                spotifyExternalUrl={currentTrack.externalUrl}
+                inputKind={inputKind}
+                isCapturing={isCapturing}
                 isPlaying={isPlaying}
                 sensitivity={sensitivity}
+                starTunnelSpeed={starTunnelSpeed}
+                onStarTunnelSpeedChange={setStarTunnelSpeed}
                 autoCycle={autoCycle}
                 roomLabel={stageRoomLabel}
                 participantCount={roomParticipants.length}
+                onStartTabCapture={() => void handleStartTabCapture()}
                 onQuickStartDemo={() => void playTrack(currentTrack)}
               >
                 {transportBar}
@@ -2033,6 +2088,22 @@ export default function App() {
                 </div>
               )}
             </div>
+
+            {/* Quiet Spotify attribution tucked neatly under the player only when playing a Spotify track */}
+            {currentTrack.platform === 'spotify' && (
+              <div className="flex items-center justify-between gap-3 px-3 py-1.5 rounded-md bg-black/50 border border-white/10 text-xs text-slate-300">
+                <a
+                  href={currentTrack.externalUrl || 'https://open.spotify.com'}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  aria-label="Open on Spotify"
+                  className="shrink-0"
+                >
+                  <SpotifyFullLogo iconHeight={21} color="green" />
+                </a>
+                <SpotifyActionLink href={currentTrack.externalUrl} label="LISTEN ON SPOTIFY" />
+              </div>
+            )}
 
             {/* Optional On-Demand V! Commands Bar */}
             {activeDrawer === 'commands' && commandsDrawerPanel}
@@ -2107,7 +2178,6 @@ export default function App() {
               spotifyWebPlayerReady={spotifyWebPlayerReady}
               inputKind={inputKind}
               onStartTabCapture={() => void handleStartTabCapture()}
-              onStartMicCapture={() => void handleStartMicCapture()}
               onStopCapture={handleStopCapture}
               onConnectOAuth={(provider) => void handleConnectOAuth(provider)}
               onDisconnectOAuth={(provider) => void handleDisconnectOAuth(provider)}

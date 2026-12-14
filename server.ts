@@ -34,33 +34,10 @@ const VALID_VISUALIZER_MODES = new Set([
   'aurora',
   'eclipse',
   'kaleidoscope',
-  'electric-nebula',
   'planet-earth',
   'fractal-spiral',
-  'liquid-chrome',
-  'optical-vortex',
   'escher-cubes',
-  'optical-beans',
-  'cafe-wall',
-  'optical-chess',
-  'optical-curves',
-  'kametanjo',
-  'optical-lines',
-  'escher-color',
-  'escher-weave',
-  'vitriol-mandala',
-  'prayer-wheel',
   'all-seeing-eye',
-  'neon-heart',
-  'bio-cells',
-  'cloud-drift',
-  'chroma-wash',
-  'reef-aquarium',
-  'moss-scales',
-  'ancient-ruins',
-  'mosaic-kite',
-  'iron-wrenches',
-  'retro-mask',
   'alchemy',
   'milkdrop-vortex',
   'starfield-tunnel',
@@ -170,33 +147,10 @@ const VISUALIZER_STYLE_ALIASES: Array<{ id: string; aliases: string[] }> = [
   { id: 'aurora', aliases: ['aurora', 'lights', 'northern'] },
   { id: 'eclipse', aliases: ['eclipse', 'solar', 'sun'] },
   { id: 'kaleidoscope', aliases: ['kaleidoscope', 'kaleid', 'mirror'] },
-  { id: 'electric-nebula', aliases: ['nebula', 'electric-nebula', 'electric', 'lightning'] },
   { id: 'planet-earth', aliases: ['earth', 'planet', 'planet-earth', 'globe', 'world'] },
   { id: 'fractal-spiral', aliases: ['fractal', 'spiral', 'fractal-spiral'] },
-  { id: 'liquid-chrome', aliases: ['chrome', 'liquid-chrome', 'mercury', 'metal'] },
-  { id: 'optical-vortex', aliases: ['vortex', 'optical', 'optical-vortex', 'hypno'] },
   { id: 'escher-cubes', aliases: ['escher', 'cubes', 'escher-cubes', 'cube'] },
-  { id: 'optical-beans', aliases: ['beans', 'optical-beans'] },
-  { id: 'cafe-wall', aliases: ['cafe', 'cafe-wall', 'wall'] },
-  { id: 'optical-chess', aliases: ['chess', 'warp-chess', 'optical-chess'] },
-  { id: 'optical-curves', aliases: ['curves', 'optical-curves'] },
-  { id: 'kametanjo', aliases: ['kametanjo'] },
-  { id: 'optical-lines', aliases: ['parallel', 'parallel-drift', 'optical-lines'] },
-  { id: 'escher-color', aliases: ['color-cubes', 'escher-color'] },
-  { id: 'escher-weave', aliases: ['sticks', 'woven-sticks', 'escher-weave'] },
-  { id: 'vitriol-mandala', aliases: ['vitriol', 'vitriol-mandala'] },
-  { id: 'prayer-wheel', aliases: ['prayer', 'prayer-wheel', 'wheel'] },
   { id: 'all-seeing-eye', aliases: ['eye', 'cosmic-eye', 'eyeball', 'all-seeing-eye'] },
-  { id: 'neon-heart', aliases: ['heart', 'pulse-heart', 'neon-heart'] },
-  { id: 'bio-cells', aliases: ['cells', 'bio-cells'] },
-  { id: 'cloud-drift', aliases: ['clouds', 'dream-clouds', 'cloud-drift', 'sky'] },
-  { id: 'chroma-wash', aliases: ['chroma', 'chroma-wash', 'wash', 'colors'] },
-  { id: 'reef-aquarium', aliases: ['reef', 'deep-reef', 'fish', 'reef-aquarium'] },
-  { id: 'moss-scales', aliases: ['moss', 'scales', 'organic-scales', 'moss-scales'] },
-  { id: 'ancient-ruins', aliases: ['ruins', 'ancient-ruins', 'facade'] },
-  { id: 'mosaic-kite', aliases: ['kite', 'kite-mosaic', 'mosaic-kite'] },
-  { id: 'iron-wrenches', aliases: ['gearworks', 'wrenches', 'iron-wrenches'] },
-  { id: 'retro-mask', aliases: ['mask', 'pop-mask', 'retro-mask'] },
   { id: 'alchemy', aliases: ['silk', 'liquid-silk', 'alchemy'] },
   { id: 'milkdrop-vortex', aliases: ['swirl', 'color-swirl', 'milkdrop', 'milkdrop-vortex'] },
   { id: 'starfield-tunnel', aliases: ['tunnel', 'star-tunnel', 'starfield', 'starfield-tunnel'] },
@@ -3497,7 +3451,26 @@ async function startServer(): Promise<void> {
   attachRoomWebSocketServer(httpServer);
 
   const distPath = path.resolve(__dirname, 'dist');
+  const publicDiscoveryPath = path.resolve(__dirname, 'public', 'discovery');
+  const distDiscoveryPath = path.join(distPath, 'discovery');
   const isProd = process.env.NODE_ENV === 'production';
+
+  // Always serve Discord Discovery media assets directly with public cross-origin headers
+  const discoveryStaticOptions = {
+    maxAge: '7d',
+    setHeaders: (res: express.Response) => {
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    },
+  };
+  app.use(
+    '/discovery',
+    express.static(isProd ? distDiscoveryPath : publicDiscoveryPath, discoveryStaticOptions),
+    express.static(publicDiscoveryPath, discoveryStaticOptions),
+    (_req, res) => {
+      res.status(404).end();
+    },
+  );
 
   if (!isProd) {
     const { createServer: createViteServer } = await import('vite');

@@ -5,6 +5,7 @@ import {
   Palette,
   Pause,
   Play,
+  Radio,
   Repeat,
   RotateCcw,
   RotateCw,
@@ -25,7 +26,6 @@ import {
   SpotifyActionLink,
   SpotifyArtwork,
   SpotifyExplicitBadge,
-  SpotifyIcon,
   SpotifyLikeButton,
 } from './SpotifyBrand';
 
@@ -58,6 +58,8 @@ interface MediaDeckProps {
   onToggleShuffle: () => void;
   onToggleRepeat: () => void;
   onToggleDrawer: (drawer: 'playlist' | 'eq' | 'settings' | 'commands') => void;
+  onStartTabCapture?: () => void;
+  onStopCapture?: () => void;
 }
 
 export function MediaDeck({
@@ -89,40 +91,43 @@ export function MediaDeck({
   onToggleShuffle,
   onToggleRepeat,
   onToggleDrawer,
+  onStartTabCapture,
+  onStopCapture,
 }: MediaDeckProps) {
   const [showRemaining, setShowRemaining] = useState(false);
   const [showFullMeta, setShowFullMeta] = useState(false);
 
-  const isLiveCapture = inputKind === 'tab-capture' || inputKind === 'mic-capture';
+  const isLiveCapture = inputKind === 'tab-capture';
   const isSpotifyTrack = currentTrack.platform === 'spotify';
   const isSpotifyEpisode =
     isSpotifyTrack &&
     (currentTrack.mediaType === 'episode' || Boolean(currentTrack.spotifyUri?.startsWith('spotify:episode:')));
+  const hasSpotifyTiming = isSpotifyTrack && durationSec > 0;
 
   // Per Spotify guidelines: when seeking is restricted (Spotify Free or external info-only),
   // progress bar must be information-only with no indication that the user can seek.
   const isSeekRestricted =
-    isLiveCapture ||
-    (isSpotifyTrack && inputKind === 'spotify-sync' && (Boolean(spotifyRestrictions?.seeking) || !spotifyCanSeek));
+    (isLiveCapture && !hasSpotifyTiming) ||
+    (isSpotifyTrack && (Boolean(spotifyRestrictions?.seeking) || !spotifyCanSeek));
 
-  const isPrevDisabled = isSpotifyTrack && inputKind === 'spotify-sync' && Boolean(spotifyRestrictions?.skippingPrev);
-  const isNextDisabled = isSpotifyTrack && inputKind === 'spotify-sync' && Boolean(spotifyRestrictions?.skippingNext);
-  const isShuffleDisabled =
-    isSpotifyTrack && inputKind === 'spotify-sync' && Boolean(spotifyRestrictions?.togglingShuffle);
-  const isRepeatDisabled =
-    isSpotifyTrack && inputKind === 'spotify-sync' && Boolean(spotifyRestrictions?.togglingRepeat);
+  const isPrevDisabled = isSpotifyTrack && Boolean(spotifyRestrictions?.skippingPrev);
+  const isNextDisabled = isSpotifyTrack && Boolean(spotifyRestrictions?.skippingNext);
+  const isShuffleDisabled = isSpotifyTrack && Boolean(spotifyRestrictions?.togglingShuffle);
+  const isRepeatDisabled = isSpotifyTrack && Boolean(spotifyRestrictions?.togglingRepeat);
 
-  const progressPct = isLiveCapture
-    ? 100
-    : durationSec > 0
-      ? Math.min(100, Math.max(0, (currentSec / durationSec) * 100))
-      : 0;
+  const progressPct =
+    isLiveCapture && !hasSpotifyTiming
+      ? 100
+      : durationSec > 0
+        ? Math.min(100, Math.max(0, (currentSec / durationSec) * 100))
+        : 0;
 
-  const displayTime = isLiveCapture
-    ? 'LIVE'
-    : showRemaining && durationSec > 0
-      ? `-${formatTimecode(Math.max(0, durationSec - currentSec))}`
-      : formatTimecode(currentSec);
+  const displayTime =
+    isLiveCapture && !hasSpotifyTiming
+      ? 'LIVE'
+      : showRemaining && durationSec > 0
+        ? `-${formatTimecode(Math.max(0, durationSec - currentSec))}`
+        : formatTimecode(currentSec);
 
   const hasLongMetadata =
     currentTrack.title.length > 23 ||
@@ -282,19 +287,21 @@ export function MediaDeck({
                       ? currentTrack.artist
                       : `${currentTrack.artist} · ${getPlatformLabel(currentTrack.platform)}`}
                 </p>
-
-                {isSpotifyTrack && (
-                  <SpotifyActionLink
-                    href={currentTrack.externalUrl}
-                    label="OPEN SPOTIFY"
-                    className="hidden sm:inline-flex text-[10px]"
-                  />
-                )}
               </div>
             </div>
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
+            {isLiveCapture && (
+              <span
+                title="Live System / Tab Audio Active"
+                className="inline-flex items-center gap-1 text-[10px] font-mono font-bold uppercase tracking-wider text-emerald-400 shrink-0"
+              >
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                <span>LIVE</span>
+              </span>
+            )}
+
             {isSpotifyTrack && spotifyConnected && currentTrack.spotifyId && onToggleSpotifyLike && (
               <SpotifyLikeButton
                 liked={spotifyLiked}
@@ -302,19 +309,6 @@ export function MediaDeck({
                 isEpisode={isSpotifyEpisode}
                 onClick={onToggleSpotifyLike}
               />
-            )}
-
-            {isSpotifyTrack && (
-              <a
-                href={currentTrack.externalUrl || 'https://open.spotify.com'}
-                target="_blank"
-                rel="noopener noreferrer"
-                title="LISTEN ON SPOTIFY"
-                aria-label="Listen on Spotify"
-                className="shrink-0 p-1 rounded-sm hover:bg-white/10 transition-colors"
-              >
-                <SpotifyIcon size={21} color="green" />
-              </a>
             )}
 
             <button
@@ -326,7 +320,7 @@ export function MediaDeck({
               }`}
             >
               {displayTime}
-              {!isLiveCapture && durationSec > 0 ? ` / ${formatTimecode(durationSec)}` : ''}
+              {(hasSpotifyTiming || !isLiveCapture) && durationSec > 0 ? ` / ${formatTimecode(durationSec)}` : ''}
             </button>
           </div>
         </div>
@@ -466,6 +460,29 @@ export function MediaDeck({
           </div>
 
           <div className="flex items-center gap-1.5 pl-2 border-l border-white/12">
+            {onStartTabCapture && (
+              <button
+                type="button"
+                onClick={() => {
+                  if (isLiveCapture && onStopCapture) {
+                    onStopCapture();
+                  } else {
+                    onStartTabCapture();
+                  }
+                }}
+                title={isLiveCapture ? 'Live Audio Active — click to stop capture' : 'Capture Live System / Tab Audio'}
+                aria-label={isLiveCapture ? 'Stop live audio capture' : 'Capture live audio'}
+                className={`h-9 px-2.5 flex items-center justify-center gap-1.5 rounded-full text-[11px] font-semibold cursor-pointer ${
+                  isLiveCapture
+                    ? 'wmp-btn-active text-emerald-400'
+                    : 'wmp-btn text-slate-200 hover:text-white'
+                }`}
+              >
+                <Radio className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">{isLiveCapture ? 'Live' : 'Audio'}</span>
+              </button>
+            )}
+
             <button
               type="button"
               onClick={() => onToggleDrawer('commands')}

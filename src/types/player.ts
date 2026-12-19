@@ -3,10 +3,6 @@ export type MusicPlatform =
   | 'apple-music'
   | 'soundcloud'
   | 'youtube'
-  | 'tidal'
-  | 'bandcamp'
-  | 'amazon-music'
-  | 'deezer'
   | 'live-capture'
   | 'local'
   | 'synth';
@@ -110,7 +106,6 @@ export interface ProviderConnectionInfo {
 
 export interface PlatformStatusResponse {
   spotify: ProviderConnectionInfo;
-  soundcloud: ProviderConnectionInfo;
 }
 
 export interface SpotifyNowPlaying {
@@ -147,7 +142,7 @@ export interface SpotifyPlaylistSummary {
 }
 
 export interface ResolvedLink {
-  platform: 'spotify' | 'apple-music' | 'soundcloud' | 'youtube' | 'bandcamp' | 'tidal' | 'amazon-music' | 'deezer';
+  platform: 'spotify' | 'apple-music' | 'soundcloud' | 'youtube';
   title: string;
   artist: string;
   artworkUrl: string;

@@ -82,10 +82,6 @@ interface RoomQueueTrack {
     | 'apple-music'
     | 'soundcloud'
     | 'youtube'
-    | 'tidal'
-    | 'bandcamp'
-    | 'amazon-music'
-    | 'deezer'
     | 'live-capture'
     | 'local'
     | 'synth';
@@ -517,7 +513,6 @@ async function unpackSpotifyCollectionWithToken(
       ? `/api/audio-proxy?url=${encodeURIComponent(item.preview_url)}`
       : undefined;
 
-    // Resolve an audio preview fallback for the first 12 tracks so non-Premium & VC listeners hear audio immediately
     if (!audioUrl && idx < 12) {
       const fallback = await searchItunesPlayableTrack(`${title} ${artist}`, requestedBy, 'spotify');
       if (fallback?.audioUrl) audioUrl = fallback.audioUrl;
@@ -641,8 +636,9 @@ async function resolveVoiceTracks(
         if (colMatch) {
           const kind = colMatch[1] as 'playlist' | 'album';
           const colId = colMatch[2];
-          if (spotifyToken) {
-            const fromApi = await unpackSpotifyCollectionWithToken(kind, colId, spotifyToken, requestedBy);
+          const token = spotifyToken || (await getSpotifyAppAccessToken());
+          if (token) {
+            const fromApi = await unpackSpotifyCollectionWithToken(kind, colId, token, requestedBy);
             if (fromApi && fromApi.tracks.length > 0) return fromApi;
           }
           const fromEmbed = await unpackPublicSpotifyEmbed(kind, colId, requestedBy);
@@ -1215,9 +1211,7 @@ app.post(
 
 app.use(express.json({ limit: '128kb' }));
 
-type ProviderName = 'spotify' | 'soundcloud';
-
-interface ProviderTokens {
+interface SpotifyTokens {
   accessToken: string;
   refreshToken?: string;
   expiresAt: number;
@@ -1231,51 +1225,67 @@ interface ProviderTokens {
 interface UserSession {
   id: string;
   createdAt: number;
-  providers: Partial<Record<ProviderName, ProviderTokens>>;
+  spotify?: SpotifyTokens;
 }
 
 interface PendingAuthState {
-  provider: ProviderName;
   sessionId?: string;
   redirectUri: string;
-  codeVerifier?: string;
+  codeVerifier: string;
   createdAt: number;
 }
 
 interface PendingExchange {
   sessionId: string;
-  provider: ProviderName;
+  expiresAt: number;
+}
+
+interface CompletedStateAuth {
+  ok: boolean;
+  sessionId?: string;
+  error?: string;
   expiresAt: number;
 }
 
 const sessions = new Map<string, UserSession>();
 const oauthStates = new Map<string, PendingAuthState>();
 const pendingExchanges = new Map<string, PendingExchange>();
+const completedStateAuths = new Map<string, CompletedStateAuth>();
 
 function getAppBaseUrl(req?: Request): string {
+  const configured = process.env.APP_URL?.trim();
   if (req) {
     const rawHost = (req.headers['x-forwarded-host'] || req.headers.host || '').toString().split(',')[0].trim();
     const rawProto = (req.headers['x-forwarded-proto'] || req.protocol || 'https').toString().split(',')[0].trim();
-    if (rawHost && /^[a-zA-Z0-9.-]+(:\d+)?$/.test(rawHost) && !rawHost.startsWith('127.0.0.1') && !rawHost.startsWith('localhost')) {
+    const hostOnly = rawHost.split(':')[0].toLowerCase();
+    if (
+      rawHost &&
+      /^[a-zA-Z0-9.-]+(:\d+)?$/.test(rawHost) &&
+      !rawHost.startsWith('127.0.0.1') &&
+      !rawHost.startsWith('localhost') &&
+      !hostOnly.endsWith('.discordsays.com')
+    ) {
       const proto = rawProto === 'http' ? 'http' : 'https';
       return `${proto}://${rawHost}`;
     }
   }
-  const configured = process.env.APP_URL?.trim();
   if (configured && /^https?:\/\//i.test(configured)) {
     return configured.replace(/\/+$/, '');
   }
   return `http://localhost:${PORT}`;
 }
 
-function getCallbackUrl(provider: ProviderName, req?: Request): string {
-  if (provider === 'spotify') {
-    const override = process.env.SPOTIFY_REDIRECT_URI?.trim();
-    if (override && /^https?:\/\//i.test(override)) {
-      return override;
-    }
+function getSpotifyCallbackUrl(req?: Request): string {
+  const override = process.env.SPOTIFY_REDIRECT_URI?.trim();
+  if (override && /^https?:\/\//i.test(override)) {
+    return override;
   }
-  return `${getAppBaseUrl(req)}/auth/${provider}/callback`;
+  const base = getAppBaseUrl(req);
+  // Spotify OAuth rejects http://localhost redirect URIs and requires explicit loopback 127.0.0.1
+  if (/^http:\/\/localhost(:\d+)?$/i.test(base)) {
+    return `${base.replace(/^http:\/\/localhost/i, 'http://127.0.0.1')}/auth/spotify/callback`;
+  }
+  return `${base}/auth/spotify/callback`;
 }
 
 function cleanupExpiredMaps(): void {
@@ -1288,6 +1298,11 @@ function cleanupExpiredMaps(): void {
   for (const [key, value] of pendingExchanges.entries()) {
     if (now > value.expiresAt) {
       pendingExchanges.delete(key);
+    }
+  }
+  for (const [key, value] of completedStateAuths.entries()) {
+    if (now > value.expiresAt) {
+      completedStateAuths.delete(key);
     }
   }
   for (const [roomId, room] of rooms.entries()) {
@@ -1317,7 +1332,6 @@ function createOrGetSession(existingToken?: string): UserSession {
   const session: UserSession = {
     id,
     createdAt: Date.now(),
-    providers: {},
   };
   sessions.set(id, session);
   return session;
@@ -1334,19 +1348,18 @@ function escapeHtml(text: string): string {
 
 function renderPopupResultHtml(payload: {
   ok: boolean;
-  provider: ProviderName;
   exchangeId?: string;
   error?: string;
 }): string {
   const safePayload = JSON.stringify({
     type: payload.ok ? 'OAUTH_AUTH_SUCCESS' : 'OAUTH_AUTH_ERROR',
-    provider: payload.provider,
+    provider: 'spotify',
     exchangeId: payload.exchangeId ?? null,
     error: payload.error ?? null,
   }).replace(/</g, '\\u003c');
 
   const rawStatusText = payload.ok
-    ? `Connected to ${payload.provider === 'spotify' ? 'Spotify' : 'SoundCloud'}. You can close this window.`
+    ? 'Connected to Spotify. You can close this window.'
     : payload.error
       ? `Authorization failed: ${payload.error}`
       : 'Authorization could not be completed. You can close this window and try again.';
@@ -1384,6 +1397,11 @@ function renderPopupResultHtml(payload: {
         try {
           if (window.opener) {
             window.opener.postMessage(msg, window.location.origin);
+            if (window.location.hostname === '127.0.0.1' || window.location.hostname === 'localhost') {
+              var portPart = window.location.port ? ':' + window.location.port : '';
+              var altHost = window.location.hostname === '127.0.0.1' ? 'localhost' : '127.0.0.1';
+              window.opener.postMessage(msg, window.location.protocol + '//' + altHost + portPart);
+            }
             sent = true;
           }
         } catch (e) {}
@@ -1408,24 +1426,20 @@ function generatePkcePair(): { verifier: string; challenge: string } {
   return { verifier, challenge };
 }
 
-async function refreshSpotifyToken(tokens: ProviderTokens): Promise<ProviderTokens | null> {
+async function refreshSpotifyToken(tokens: SpotifyTokens): Promise<SpotifyTokens | null> {
   const clientId = process.env.SPOTIFY_CLIENT_ID?.trim();
   if (!clientId || !tokens.refreshToken) {
     return null;
   }
 
-  const body = new URLSearchParams({
-    grant_type: 'refresh_token',
-    refresh_token: tokens.refreshToken,
-    client_id: clientId,
-  });
-
   const resp = await fetch(SPOTIFY_TOKEN_URL, {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/x-www-form-urlencoded',
-    },
-    body,
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({
+      grant_type: 'refresh_token',
+      refresh_token: tokens.refreshToken,
+      client_id: clientId,
+    }),
   });
 
   if (!resp.ok) return null;
@@ -1444,7 +1458,7 @@ async function refreshSpotifyToken(tokens: ProviderTokens): Promise<ProviderToke
 }
 
 async function getValidSpotifyToken(session: UserSession): Promise<string | null> {
-  const tokens = session.providers.spotify;
+  const tokens = session.spotify;
   if (!tokens) return null;
   if (Date.now() >= tokens.expiresAt) {
     const refreshed = await refreshSpotifyToken(tokens);
@@ -1453,119 +1467,98 @@ async function getValidSpotifyToken(session: UserSession): Promise<string | null
   return tokens.accessToken;
 }
 
-// --- Platform Configuration & Session Status ---
+let cachedSpotifyAppToken: { token: string; expiresAt: number } | null = null;
+
+async function getSpotifyAppAccessToken(): Promise<string | null> {
+  if (cachedSpotifyAppToken && Date.now() < cachedSpotifyAppToken.expiresAt - 60_000) {
+    return cachedSpotifyAppToken.token;
+  }
+  const clientId = process.env.SPOTIFY_CLIENT_ID?.trim();
+  const clientSecret = process.env.SPOTIFY_CLIENT_SECRET?.trim();
+  if (!clientId || !clientSecret) return null;
+
+  try {
+    const basicAuth = Buffer.from(`${clientId}:${clientSecret}`).toString('base64');
+    const resp = await fetch(SPOTIFY_TOKEN_URL, {
+      method: 'POST',
+      headers: {
+        Authorization: `Basic ${basicAuth}`,
+        'Content-Type': 'application/x-www-form-urlencoded',
+      },
+      body: new URLSearchParams({ grant_type: 'client_credentials' }),
+    });
+    if (!resp.ok) return null;
+    const data = (await resp.json()) as { access_token?: string; expires_in?: number };
+    if (!data.access_token) return null;
+    cachedSpotifyAppToken = {
+      token: data.access_token,
+      expiresAt: Date.now() + (data.expires_in ?? 3600) * 1000,
+    };
+    return data.access_token;
+  } catch {
+    return null;
+  }
+}
+
+// --- Spotify Status, OAuth, Search, Playlists & Playback ---
 
 app.get('/api/platforms/status', (req: Request, res: Response) => {
   const session = getSessionFromRequest(req);
   const spotifyConfigured = Boolean(process.env.SPOTIFY_CLIENT_ID?.trim());
-  const soundcloudConfigured = Boolean(
-    process.env.SOUNDCLOUD_CLIENT_ID?.trim() && process.env.SOUNDCLOUD_CLIENT_SECRET?.trim(),
-  );
 
   res.json({
     spotify: {
       configured: spotifyConfigured,
-      connected: Boolean(session?.providers.spotify),
-      profile: session?.providers.spotify?.profile ?? null,
-      callbackUrl: getCallbackUrl('spotify', req),
+      connected: Boolean(session?.spotify),
+      profile: session?.spotify?.profile ?? null,
+      callbackUrl: getSpotifyCallbackUrl(req),
       requiredEnvVars: ['SPOTIFY_CLIENT_ID'],
-    },
-    soundcloud: {
-      configured: soundcloudConfigured,
-      connected: Boolean(session?.providers.soundcloud),
-      profile: session?.providers.soundcloud?.profile ?? null,
-      callbackUrl: getCallbackUrl('soundcloud', req),
-      requiredEnvVars: ['SOUNDCLOUD_CLIENT_ID', 'SOUNDCLOUD_CLIENT_SECRET'],
     },
   });
 });
 
-// --- OAuth Authorization URL Builders ---
-
-app.get('/api/auth/:provider/url', (req: Request, res: Response) => {
-  const provider = req.params.provider as ProviderName;
-  if (provider !== 'spotify' && provider !== 'soundcloud') {
-    res.status(400).json({ error: 'Unsupported OAuth provider.' });
-    return;
-  }
-
+app.get('/api/auth/spotify/url', (req: Request, res: Response) => {
   const existingSession = getSessionFromRequest(req);
-  const redirectUri = getCallbackUrl(provider, req);
+  const redirectUri = getSpotifyCallbackUrl(req);
+  const clientId = process.env.SPOTIFY_CLIENT_ID?.trim();
 
-  if (provider === 'spotify') {
-    const clientId = process.env.SPOTIFY_CLIENT_ID?.trim();
-    if (!clientId) {
-      res.status(200).json({
-        configured: false,
-        provider: 'spotify',
-        callbackUrl: redirectUri,
-        requiredEnvVars: ['SPOTIFY_CLIENT_ID'],
-      });
-      return;
-    }
-
-    const state = crypto.randomBytes(24).toString('hex');
-    const pkce = generatePkcePair();
-    oauthStates.set(state, {
-      provider: 'spotify',
-      sessionId: existingSession?.id,
-      redirectUri,
-      codeVerifier: pkce.verifier,
-      createdAt: Date.now(),
-    });
-
-    const params = new URLSearchParams({
-      client_id: clientId,
-      response_type: 'code',
-      redirect_uri: redirectUri,
-      state,
-      scope: SPOTIFY_SCOPES,
-      code_challenge_method: 'S256',
-      code_challenge: pkce.challenge,
-      show_dialog: 'true',
-    });
-
-    res.json({
-      configured: true,
-      url: `${SPOTIFY_AUTHORIZE_URL}?${params.toString()}`,
-    });
-    return;
-  }
-
-  const scClientId = process.env.SOUNDCLOUD_CLIENT_ID?.trim();
-  const scClientSecret = process.env.SOUNDCLOUD_CLIENT_SECRET?.trim();
-  if (!scClientId || !scClientSecret) {
+  if (!clientId) {
     res.status(200).json({
       configured: false,
-      provider: 'soundcloud',
+      provider: 'spotify',
       callbackUrl: redirectUri,
-      requiredEnvVars: ['SOUNDCLOUD_CLIENT_ID', 'SOUNDCLOUD_CLIENT_SECRET'],
+      requiredEnvVars: ['SPOTIFY_CLIENT_ID'],
     });
     return;
   }
 
   const state = crypto.randomBytes(24).toString('hex');
+  const pkce = generatePkcePair();
   oauthStates.set(state, {
-    provider: 'soundcloud',
     sessionId: existingSession?.id,
     redirectUri,
+    codeVerifier: pkce.verifier,
     createdAt: Date.now(),
   });
 
   const params = new URLSearchParams({
-    client_id: scClientId,
-    redirect_uri: redirectUri,
+    client_id: clientId,
     response_type: 'code',
+    redirect_uri: redirectUri,
     state,
+    scope: SPOTIFY_SCOPES,
+    code_challenge_method: 'S256',
+    code_challenge: pkce.challenge,
+    show_dialog: 'true',
   });
 
   res.json({
     configured: true,
-    url: `https://secure.soundcloud.com/authorize?${params.toString()}`,
+    url: `${SPOTIFY_AUTHORIZE_URL}?${params.toString()}`,
+    state,
+    callbackUrl: redirectUri,
   });
 });
-
-// --- OAuth Callbacks (Handle trailing slash variations) ---
 
 async function handleSpotifyCallback(req: Request, res: Response): Promise<void> {
   const code = typeof req.query.code === 'string' ? req.query.code : '';
@@ -1573,33 +1566,38 @@ async function handleSpotifyCallback(req: Request, res: Response): Promise<void>
   const oauthError = typeof req.query.error === 'string' ? req.query.error : '';
 
   if (oauthError || !code || !state) {
-    res.status(400).send(renderPopupResultHtml({ ok: false, provider: 'spotify', error: oauthError || 'Missing code' }));
+    if (state) {
+      completedStateAuths.set(state, {
+        ok: false,
+        error: oauthError || 'Authorization declined.',
+        expiresAt: Date.now() + 2 * 60_000,
+      });
+    }
+    res.status(400).send(renderPopupResultHtml({ ok: false, error: oauthError || 'Missing code' }));
     return;
   }
 
   const pending = oauthStates.get(state);
   oauthStates.delete(state);
-  if (!pending || pending.provider !== 'spotify') {
-    res.status(400).send(renderPopupResultHtml({ ok: false, provider: 'spotify', error: 'Invalid state' }));
+  if (!pending) {
+    res.status(400).send(renderPopupResultHtml({ ok: false, error: 'Invalid state' }));
     return;
   }
 
   const clientId = process.env.SPOTIFY_CLIENT_ID?.trim();
   if (!clientId || !pending.codeVerifier) {
-    res.status(500).send(renderPopupResultHtml({ ok: false, provider: 'spotify', error: 'Server missing PKCE state or client ID' }));
+    res.status(500).send(renderPopupResultHtml({ ok: false, error: 'Server missing PKCE state or client ID' }));
     return;
   }
 
   try {
     const tokenResp = await fetch(SPOTIFY_TOKEN_URL, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/x-www-form-urlencoded',
-      },
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: new URLSearchParams({
         grant_type: 'authorization_code',
         code,
-        redirect_uri: pending.redirectUri || getCallbackUrl('spotify', req),
+        redirect_uri: pending.redirectUri || getSpotifyCallbackUrl(req),
         client_id: clientId,
         code_verifier: pending.codeVerifier,
       }),
@@ -1616,7 +1614,8 @@ async function handleSpotifyCallback(req: Request, res: Response): Promise<void>
       } catch {
         // Keep default reason
       }
-      res.status(502).send(renderPopupResultHtml({ ok: false, provider: 'spotify', error: reason }));
+      completedStateAuths.set(state, { ok: false, error: reason, expiresAt: Date.now() + 2 * 60_000 });
+      res.status(502).send(renderPopupResultHtml({ ok: false, error: reason }));
       return;
     }
 
@@ -1626,19 +1625,15 @@ async function handleSpotifyCallback(req: Request, res: Response): Promise<void>
       expires_in?: number;
     };
 
-    let profile: ProviderTokens['profile'] | undefined;
+    let profile: SpotifyTokens['profile'] | undefined;
     const meResp = await fetch('https://api.spotify.com/v1/me', {
       headers: { Authorization: `Bearer ${tokenData.access_token}` },
     });
     if (meResp.status === 403) {
-      res.status(403).send(
-        renderPopupResultHtml({
-          ok: false,
-          provider: 'spotify',
-          error:
-            'Add your Spotify account email under Spotify Developer Dashboard -> Settings -> User Management (Development Mode), then retry.',
-        }),
-      );
+      const devModeMsg =
+        'Add your Spotify account email under Spotify Developer Dashboard -> Settings -> User Management (Development Mode), then retry.';
+      completedStateAuths.set(state, { ok: false, error: devModeMsg, expiresAt: Date.now() + 2 * 60_000 });
+      res.status(403).send(renderPopupResultHtml({ ok: false, error: devModeMsg }));
       return;
     }
     if (meResp.ok) {
@@ -1655,7 +1650,7 @@ async function handleSpotifyCallback(req: Request, res: Response): Promise<void>
     }
 
     const session = createOrGetSession(pending.sessionId);
-    session.providers.spotify = {
+    session.spotify = {
       accessToken: tokenData.access_token,
       refreshToken: tokenData.refresh_token,
       expiresAt: Date.now() + (tokenData.expires_in ?? 3600) * 1000 - SPOTIFY_EXPIRY_MARGIN_MS,
@@ -1665,106 +1660,18 @@ async function handleSpotifyCallback(req: Request, res: Response): Promise<void>
     const exchangeId = crypto.randomBytes(24).toString('hex');
     pendingExchanges.set(exchangeId, {
       sessionId: session.id,
-      provider: 'spotify',
       expiresAt: Date.now() + 45_000,
     });
-
-    res.send(renderPopupResultHtml({ ok: true, provider: 'spotify', exchangeId }));
-  } catch {
-    res.status(500).send(renderPopupResultHtml({ ok: false, provider: 'spotify', error: 'Authorization failed' }));
-  }
-}
-
-async function handleSoundCloudCallback(req: Request, res: Response): Promise<void> {
-  const code = typeof req.query.code === 'string' ? req.query.code : '';
-  const state = typeof req.query.state === 'string' ? req.query.state : '';
-  const oauthError = typeof req.query.error === 'string' ? req.query.error : '';
-
-  if (oauthError || !code || !state) {
-    res
-      .status(400)
-      .send(renderPopupResultHtml({ ok: false, provider: 'soundcloud', error: oauthError || 'Missing code' }));
-    return;
-  }
-
-  const pending = oauthStates.get(state);
-  oauthStates.delete(state);
-  if (!pending || pending.provider !== 'soundcloud') {
-    res.status(400).send(renderPopupResultHtml({ ok: false, provider: 'soundcloud', error: 'Invalid state' }));
-    return;
-  }
-
-  const clientId = process.env.SOUNDCLOUD_CLIENT_ID?.trim();
-  const clientSecret = process.env.SOUNDCLOUD_CLIENT_SECRET?.trim();
-  if (!clientId || !clientSecret) {
-    res
-      .status(500)
-      .send(renderPopupResultHtml({ ok: false, provider: 'soundcloud', error: 'Server missing credentials' }));
-    return;
-  }
-
-  try {
-    const tokenResp = await fetch('https://secure.soundcloud.com/oauth/token', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/x-www-form-urlencoded',
-        Accept: 'application/json',
-      },
-      body: new URLSearchParams({
-        grant_type: 'authorization_code',
-        client_id: clientId,
-        client_secret: clientSecret,
-        redirect_uri: pending.redirectUri || getCallbackUrl('soundcloud', req),
-        code,
-      }),
-    });
-
-    if (!tokenResp.ok) {
-      res.status(502).send(renderPopupResultHtml({ ok: false, provider: 'soundcloud', error: 'Token exchange failed' }));
-      return;
-    }
-
-    const tokenData = (await tokenResp.json()) as {
-      access_token: string;
-      refresh_token?: string;
-      expires_in?: number;
-    };
-
-    let profile: ProviderTokens['profile'] | undefined;
-    const meResp = await fetch('https://api.soundcloud.com/me', {
-      headers: { Authorization: `OAuth ${tokenData.access_token}` },
-    });
-    if (meResp.ok) {
-      const me = (await meResp.json()) as {
-        id: number | string;
-        username?: string;
-        avatar_url?: string;
-      };
-      profile = {
-        id: String(me.id),
-        displayName: me.username || `SoundCloud User`,
-        avatarUrl: me.avatar_url,
-      };
-    }
-
-    const session = createOrGetSession(pending.sessionId);
-    session.providers.soundcloud = {
-      accessToken: tokenData.access_token,
-      refreshToken: tokenData.refresh_token,
-      expiresAt: Date.now() + (tokenData.expires_in ?? 3600) * 1000 - 30_000,
-      profile,
-    };
-
-    const exchangeId = crypto.randomBytes(24).toString('hex');
-    pendingExchanges.set(exchangeId, {
+    completedStateAuths.set(state, {
+      ok: true,
       sessionId: session.id,
-      provider: 'soundcloud',
-      expiresAt: Date.now() + 45_000,
+      expiresAt: Date.now() + 2 * 60_000,
     });
 
-    res.send(renderPopupResultHtml({ ok: true, provider: 'soundcloud', exchangeId }));
+    res.send(renderPopupResultHtml({ ok: true, exchangeId }));
   } catch {
-    res.status(500).send(renderPopupResultHtml({ ok: false, provider: 'soundcloud', error: 'Authorization failed' }));
+    completedStateAuths.set(state, { ok: false, error: 'Authorization failed', expiresAt: Date.now() + 2 * 60_000 });
+    res.status(500).send(renderPopupResultHtml({ ok: false, error: 'Authorization failed' }));
   }
 }
 
@@ -1772,8 +1679,41 @@ app.get(['/auth/spotify/callback', '/auth/spotify/callback/'], (req, res) => {
   void handleSpotifyCallback(req, res);
 });
 
-app.get(['/auth/soundcloud/callback', '/auth/soundcloud/callback/'], (req, res) => {
-  void handleSoundCloudCallback(req, res);
+app.get('/api/auth/spotify/poll', (req: Request, res: Response) => {
+  const state = typeof req.query.state === 'string' ? req.query.state.trim() : '';
+  if (!state || !/^[a-f0-9]{24,96}$/i.test(state)) {
+    res.status(400).json({ error: 'Invalid OAuth poll state.' });
+    return;
+  }
+
+  const completed = completedStateAuths.get(state);
+  if (!completed) {
+    res.json({ status: oauthStates.has(state) ? 'pending' : 'expired' });
+    return;
+  }
+
+  completedStateAuths.delete(state);
+  if (Date.now() > completed.expiresAt) {
+    res.json({ status: 'expired' });
+    return;
+  }
+
+  if (!completed.ok || !completed.sessionId) {
+    res.json({ status: 'error', error: completed.error || 'Spotify authorization failed.' });
+    return;
+  }
+
+  const session = sessions.get(completed.sessionId);
+  if (!session) {
+    res.json({ status: 'expired' });
+    return;
+  }
+
+  res.json({
+    status: 'complete',
+    sessionToken: session.id,
+    profile: session.spotify?.profile ?? null,
+  });
 });
 
 app.post('/api/auth/session/claim', (req: Request, res: Response) => {
@@ -1798,21 +1738,18 @@ app.post('/api/auth/session/claim', (req: Request, res: Response) => {
 
   res.json({
     sessionToken: session.id,
-    provider: entry.provider,
-    profile: session.providers[entry.provider]?.profile ?? null,
+    provider: 'spotify',
+    profile: session.spotify?.profile ?? null,
   });
 });
 
-app.post('/api/auth/:provider/disconnect', (req: Request, res: Response) => {
-  const provider = req.params.provider as ProviderName;
+app.post('/api/auth/spotify/disconnect', (req: Request, res: Response) => {
   const session = getSessionFromRequest(req);
-  if (session && (provider === 'spotify' || provider === 'soundcloud')) {
-    delete session.providers[provider];
+  if (session) {
+    delete session.spotify;
   }
   res.json({ ok: true });
 });
-
-// --- Spotify Live Playback & Audio Features Proxy ---
 
 app.get('/api/spotify/now-playing', async (req: Request, res: Response) => {
   const session = getSessionFromRequest(req);
@@ -1845,7 +1782,7 @@ app.get('/api/spotify/now-playing', async (req: Request, res: Response) => {
     const playback = (await resp.json()) as {
       is_playing: boolean;
       progress_ms?: number;
-      device?: { name: string; volume_percent?: number };
+      device?: { name: string };
       item?: {
         id: string;
         name: string;
@@ -1954,7 +1891,6 @@ app.post('/api/spotify/control', async (req: Request, res: Response) => {
   }
 });
 
-// Spotify Web Playback SDK token + Playlist Import + Full-Track Playback
 app.get('/api/spotify/sdk-token', async (req: Request, res: Response) => {
   const session = getSessionFromRequest(req);
   if (!session) {
@@ -1968,39 +1904,6 @@ app.get('/api/spotify/sdk-token', async (req: Request, res: Response) => {
   }
   res.json({ accessToken: token });
 });
-
-let cachedSpotifyAppToken: { token: string; expiresAt: number } | null = null;
-
-async function getSpotifyAppAccessToken(): Promise<string | null> {
-  if (cachedSpotifyAppToken && Date.now() < cachedSpotifyAppToken.expiresAt - 60_000) {
-    return cachedSpotifyAppToken.token;
-  }
-  const clientId = process.env.SPOTIFY_CLIENT_ID?.trim();
-  const clientSecret = process.env.SPOTIFY_CLIENT_SECRET?.trim();
-  if (!clientId || !clientSecret) return null;
-
-  try {
-    const basicAuth = Buffer.from(`${clientId}:${clientSecret}`).toString('base64');
-    const resp = await fetch('https://accounts.spotify.com/api/token', {
-      method: 'POST',
-      headers: {
-        Authorization: `Basic ${basicAuth}`,
-        'Content-Type': 'application/x-www-form-urlencoded',
-      },
-      body: new URLSearchParams({ grant_type: 'client_credentials' }),
-    });
-    if (!resp.ok) return null;
-    const data = (await resp.json()) as { access_token?: string; expires_in?: number };
-    if (!data.access_token) return null;
-    cachedSpotifyAppToken = {
-      token: data.access_token,
-      expiresAt: Date.now() + (data.expires_in ?? 3600) * 1000,
-    };
-    return data.access_token;
-  } catch {
-    return null;
-  }
-}
 
 app.get('/api/spotify/search', async (req: Request, res: Response) => {
   const q = typeof req.query.q === 'string' ? req.query.q.trim().slice(0, 120) : '';
@@ -2194,55 +2097,15 @@ app.post('/api/spotify/play-uri', async (req: Request, res: Response) => {
         error:
           resp.status === 403
             ? 'Spotify Premium is required to play full tracks via the Spotify Web Player.'
-            : 'Could not start Spotify playback.',
+            : resp.status === 404
+              ? 'Spotify Web Player device is not active yet. Open Spotify or refresh your connection.'
+              : 'Could not start Spotify playback.',
       });
       return;
     }
     res.json({ ok: true });
   } catch {
     res.status(502).json({ error: 'Failed to start Spotify playback.' });
-  }
-});
-
-// --- SoundCloud Likes Proxy ---
-
-app.get('/api/soundcloud/likes', async (req: Request, res: Response) => {
-  const session = getSessionFromRequest(req);
-  const tokens = session?.providers.soundcloud;
-  if (!tokens) {
-    res.status(401).json({ error: 'Not connected to SoundCloud.' });
-    return;
-  }
-
-  try {
-    const resp = await fetch('https://api.soundcloud.com/me/likes/tracks?limit=15', {
-      headers: { Authorization: `OAuth ${tokens.accessToken}` },
-    });
-    if (!resp.ok) {
-      res.status(resp.status).json({ error: 'Failed to fetch SoundCloud likes.' });
-      return;
-    }
-    const raw = (await resp.json()) as Array<{
-      id: number;
-      title: string;
-      duration: number;
-      permalink_url: string;
-      artwork_url?: string;
-      user?: { username: string };
-    }>;
-
-    res.json({
-      tracks: raw.map((t) => ({
-        id: `sc-${t.id}`,
-        title: t.title,
-        artist: t.user?.username || 'SoundCloud Artist',
-        durationSec: Math.round((t.duration || 0) / 1000),
-        artworkUrl: t.artwork_url?.replace('-large', '-t300x300') || '',
-        externalUrl: t.permalink_url,
-      })),
-    });
-  } catch {
-    res.status(502).json({ error: 'Could not reach SoundCloud API.' });
   }
 });
 
@@ -2306,6 +2169,11 @@ app.get('/api/catalog/search', async (req: Request, res: Response) => {
 // --- Strictly Allowlisted Audio Preview Stream Proxy for Web Audio FFT ---
 // Allows CORS-free Web Audio AnalyserNode + 10-Band EQ on Apple Music preview streams
 
+function isAllowedAudioHost(url: URL): boolean {
+  const host = url.hostname.toLowerCase();
+  return url.protocol === 'https:' && (host.endsWith('.mzstatic.com') || host === 'p.scdn.co');
+}
+
 app.get('/api/audio-proxy', async (req: Request, res: Response) => {
   const rawUrl = typeof req.query.url === 'string' ? req.query.url.trim() : '';
   if (!rawUrl) {
@@ -2313,27 +2181,39 @@ app.get('/api/audio-proxy', async (req: Request, res: Response) => {
     return;
   }
 
-  let parsed: URL;
+  let currentUrl: URL;
   try {
-    parsed = new URL(rawUrl);
+    currentUrl = new URL(rawUrl);
   } catch {
     res.status(400).json({ error: 'Invalid URL.' });
     return;
   }
 
-  const host = parsed.hostname.toLowerCase();
-  const isAllowedHost =
-    parsed.protocol === 'https:' &&
-    (host.endsWith('.mzstatic.com') || host === 'p.scdn.co');
-
-  if (!isAllowedHost) {
+  if (!isAllowedAudioHost(currentUrl)) {
     res.status(403).json({ error: 'Audio host is not in the permitted streaming allowlist.' });
     return;
   }
 
   try {
-    const upstream = await fetch(parsed.toString(), { redirect: 'manual' });
-    if (!upstream.ok || !upstream.body) {
+    const reqHeaders: Record<string, string> = {};
+    if (typeof req.headers.range === 'string' && req.headers.range.trim()) {
+      reqHeaders.Range = req.headers.range;
+    }
+
+    let upstream = await fetch(currentUrl.toString(), { redirect: 'manual', headers: reqHeaders });
+    for (let hop = 0; hop < 2 && upstream.status >= 300 && upstream.status < 400; hop++) {
+      const loc = upstream.headers.get('location');
+      if (!loc) break;
+      const nextUrl = new URL(loc, currentUrl);
+      if (!isAllowedAudioHost(nextUrl)) {
+        res.status(403).json({ error: 'Redirect target is not in the permitted streaming allowlist.' });
+        return;
+      }
+      currentUrl = nextUrl;
+      upstream = await fetch(currentUrl.toString(), { redirect: 'manual', headers: reqHeaders });
+    }
+
+    if ((!upstream.ok && upstream.status !== 206) || !upstream.body) {
       res.status(502).json({ error: 'Upstream audio stream unavailable.' });
       return;
     }
@@ -2344,7 +2224,13 @@ app.get('/api/audio-proxy', async (req: Request, res: Response) => {
       return;
     }
 
+    res.status(upstream.status);
     res.setHeader('Content-Type', contentType);
+    res.setHeader('Accept-Ranges', upstream.headers.get('accept-ranges') || 'bytes');
+    const contentRange = upstream.headers.get('content-range');
+    if (contentRange) res.setHeader('Content-Range', contentRange);
+    const contentLength = upstream.headers.get('content-length');
+    if (contentLength) res.setHeader('Content-Length', contentLength);
     res.setHeader('Cache-Control', 'public, max-age=3600');
     const arrayBuffer = await upstream.arrayBuffer();
     res.send(Buffer.from(arrayBuffer));
@@ -2356,7 +2242,7 @@ app.get('/api/audio-proxy', async (req: Request, res: Response) => {
 // --- Universal Music Platform URL Resolver (SSRF-hardened Allowlist) ---
 
 interface ResolvedLink {
-  platform: 'spotify' | 'apple-music' | 'soundcloud' | 'youtube' | 'bandcamp' | 'tidal' | 'amazon-music' | 'deezer';
+  platform: 'spotify' | 'apple-music' | 'soundcloud' | 'youtube';
   title: string;
   artist: string;
   artworkUrl: string;
@@ -2550,59 +2436,9 @@ app.post('/api/resolve-link', async (req: Request, res: Response) => {
       return;
     }
 
-    // 5. Tidal / Bandcamp / Amazon Music / Deezer
-    if (host === 'tidal.com' || host === 'listen.tidal.com') {
-      res.json({
-        resolved: {
-          platform: 'tidal',
-          title: 'Tidal Stream Link',
-          artist: 'Tidal — Use Live Tab Audio Capture for real-time FFT visualization',
-          artworkUrl: '',
-          externalUrl: parsed.toString(),
-          embedUrl: null,
-          previewUrl: null,
-        } satisfies ResolvedLink,
-      });
-      return;
-    }
-
-    if (host.endsWith('.bandcamp.com') || host === 'bandcamp.com') {
-      res.json({
-        resolved: {
-          platform: 'bandcamp',
-          title: decodeURIComponent(parsed.pathname.split('/').filter(Boolean).pop() || 'Bandcamp Release').replace(
-            /-/g,
-            ' ',
-          ),
-          artist: host.replace('.bandcamp.com', ''),
-          artworkUrl: '',
-          externalUrl: parsed.toString(),
-          embedUrl: null,
-          previewUrl: null,
-        } satisfies ResolvedLink,
-      });
-      return;
-    }
-
-    if (host === 'music.amazon.com' || host.endsWith('.deezer.com') || host === 'deezer.com') {
-      const isDeezer = host.includes('deezer');
-      res.json({
-        resolved: {
-          platform: isDeezer ? 'deezer' : 'amazon-music',
-          title: isDeezer ? 'Deezer Stream Link' : 'Amazon Music Link',
-          artist: 'Use Live Tab Audio Capture to visualize live playback',
-          artworkUrl: '',
-          externalUrl: parsed.toString(),
-          embedUrl: null,
-          previewUrl: null,
-        } satisfies ResolvedLink,
-      });
-      return;
-    }
-
     res.status(400).json({
       error:
-        'Supported URLs: Spotify, Apple Music, SoundCloud, YouTube / YouTube Music, Tidal, Bandcamp, Amazon Music, and Deezer.',
+        'Supported links: Spotify, Apple Music, SoundCloud, and YouTube. For other streaming apps, use Capture Live Audio.',
     });
   } catch {
     res.status(502).json({ error: 'Could not resolve track metadata from that platform.' });
@@ -2946,7 +2782,8 @@ function attachRoomWebSocketServer(server: http.Server): void {
 
   server.on('upgrade', (request, socket, head) => {
     try {
-      const reqUrl = new URL(request.url || '/', `http://${request.headers.host || 'localhost'}`);
+      const normalizedUrl = (request.url || '/').replace(/^\/\.proxy(?=\/|$)/, '') || '/';
+      const reqUrl = new URL(normalizedUrl, `http://${request.headers.host || 'localhost'}`);
       if (reqUrl.pathname === '/ws/room') {
         wss.handleUpgrade(request, socket, head, (ws) => {
           wss.emit('connection', ws, request);
@@ -2977,6 +2814,7 @@ function attachRoomWebSocketServer(server: http.Server): void {
           trackTitle?: string;
           trackArtist?: string;
           trackId?: string;
+          activeTrack?: Partial<RoomQueueTrack>;
         };
       };
       try {
@@ -3086,6 +2924,64 @@ function attachRoomWebSocketServer(server: http.Server): void {
         if (typeof p.trackId === 'string' && p.trackId.length <= 80) {
           activeRoom.trackId = p.trackId;
           changed = true;
+        }
+        if (p.activeTrack && typeof p.activeTrack === 'object' && typeof p.activeTrack.id === 'string' && typeof p.activeTrack.title === 'string') {
+          const t = p.activeTrack;
+          const cleanAudioUrl =
+            typeof t.audioUrl === 'string' && t.audioUrl.startsWith('/api/audio-proxy?url=')
+              ? t.audioUrl.slice(0, 1024)
+              : undefined;
+          const cleanArtwork =
+            typeof t.artworkUrl === 'string' && /^https:\/\//i.test(t.artworkUrl)
+              ? t.artworkUrl.slice(0, 512)
+              : undefined;
+          const cleanExternal =
+            typeof t.externalUrl === 'string' && /^https?:\/\//i.test(t.externalUrl)
+              ? t.externalUrl.slice(0, 512)
+              : undefined;
+          const allowedPlatform =
+            t.platform === 'spotify' ||
+            t.platform === 'apple-music' ||
+            t.platform === 'soundcloud' ||
+            t.platform === 'youtube' ||
+            t.platform === 'synth'
+              ? t.platform
+              : null;
+
+          if (allowedPlatform && (cleanAudioUrl || allowedPlatform === 'synth' || t.spotifyUri)) {
+            const sender = activeRoom.clients.get(ws);
+            const rawId = typeof t.id === 'string' ? t.id : '';
+            const rawTitle = typeof t.title === 'string' ? t.title : '';
+            const sanitizedTrack: RoomQueueTrack = {
+              id: rawId.slice(0, 80),
+              title: rawTitle.trim().slice(0, 100),
+              artist: (typeof t.artist === 'string' ? t.artist : 'Unknown Artist').trim().slice(0, 100),
+              album: typeof t.album === 'string' ? t.album.trim().slice(0, 100) : undefined,
+              durationSec: typeof t.durationSec === 'number' && Number.isFinite(t.durationSec) ? Math.max(1, Math.min(3600, t.durationSec)) : 30,
+              platform: allowedPlatform,
+              artworkUrl: cleanArtwork,
+              audioUrl: cleanAudioUrl,
+              externalUrl: cleanExternal,
+              synthPresetId: t.synthPresetId,
+              spotifyUri: typeof t.spotifyUri === 'string' && t.spotifyUri.startsWith('spotify:') ? t.spotifyUri.slice(0, 120) : undefined,
+              requestedBy: sender?.name || 'Listener',
+            };
+            const existingIdx = activeRoom.queue.findIndex((q) => q.id === sanitizedTrack.id);
+            if (existingIdx >= 0) {
+              activeRoom.queue[existingIdx] = sanitizedTrack;
+              activeRoom.queueIndex = existingIdx;
+            } else {
+              if (activeRoom.queue.length >= 60) {
+                activeRoom.queue.shift();
+              }
+              activeRoom.queue.push(sanitizedTrack);
+              activeRoom.queueIndex = activeRoom.queue.length - 1;
+            }
+            activeRoom.trackId = sanitizedTrack.id;
+            activeRoom.trackTitle = sanitizedTrack.title;
+            activeRoom.trackArtist = sanitizedTrack.artist;
+            changed = true;
+          }
         }
 
         if (changed) {

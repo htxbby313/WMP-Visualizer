@@ -1,6 +1,5 @@
 {
-  "name": "PulseAmp",
-  "description": "A 90s and 2000s retro media player and real-time audio visualizer connecting Spotify, Apple Music, SoundCloud, and any live music platform.",
-  "requestFramePermissions": ["microphone"],
-  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+  "name": "WMP Visualizer",
+  "description": "A 90s and 2000s retro media player and real-time audio visualizer with live browser audio capture, local playback, and Discord Voice Channel rooms.",
+  "requestFramePermissions": ["microphone"]
 }

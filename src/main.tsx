@@ -5,6 +5,10 @@ import App from './App.tsx';
 import {isRunningInsideDiscord} from './lib/discordActivity';
 import './index.css';
 
+if (typeof HTMLElement !== 'undefined' && !Object.hasOwn(HTMLElement.prototype, 'popover')) {
+  void import('@oddbird/popover-polyfill');
+}
+
 interface ErrorBoundaryState {
   hasError: boolean;
 }

@@ -1,12 +1,52 @@
 // Lightweight wrapper around the official Spotify Web Playback SDK
 // Enables full-length Spotify Premium track & playlist playback directly inside WMP Visualizer
 
+export interface SpotifySdkTrackInfo {
+  id: string;
+  uri: string;
+  name: string;
+  artist: string;
+  album: string;
+  artworkUrl: string;
+  durationMs: number;
+}
+
+export interface SpotifySdkStateSnapshot {
+  paused: boolean;
+  positionMs: number;
+  durationMs: number;
+  track: SpotifySdkTrackInfo | null;
+}
+
+interface RawSpotifyPlaybackState {
+  paused?: boolean;
+  position?: number;
+  duration?: number;
+  track_window?: {
+    current_track?: {
+      id?: string;
+      uri?: string;
+      name?: string;
+      duration_ms?: number;
+      artists?: Array<{ name?: string }>;
+      album?: {
+        name?: string;
+        images?: Array<{ url?: string }>;
+      };
+    };
+  };
+}
+
 interface SpotifySdkPlayer {
   connect: () => Promise<boolean>;
   disconnect: () => void;
+  activateElement?: () => Promise<void>;
+  getCurrentState?: () => Promise<RawSpotifyPlaybackState | null>;
   togglePlay: () => Promise<void>;
   pause: () => Promise<void>;
   resume: () => Promise<void>;
+  nextTrack?: () => Promise<void>;
+  previousTrack?: () => Promise<void>;
   seek: (positionMs: number) => Promise<void>;
   setVolume: (volume: number) => Promise<void>;
   addListener: (event: string, cb: (payload: unknown) => void) => void;
@@ -29,6 +69,30 @@ let sdkLoadPromise: Promise<void> | null = null;
 let activePlayer: SpotifySdkPlayer | null = null;
 let activeDeviceId: string | null = null;
 
+function mapRawState(state: RawSpotifyPlaybackState | null): SpotifySdkStateSnapshot | null {
+  if (!state || typeof state.paused !== 'boolean') return null;
+  const rawTrack = state.track_window?.current_track;
+  const track: SpotifySdkTrackInfo | null =
+    rawTrack && rawTrack.name
+      ? {
+          id: rawTrack.id || rawTrack.uri || 'spotify-track',
+          uri: rawTrack.uri || '',
+          name: rawTrack.name,
+          artist: (rawTrack.artists ?? []).map((a) => a.name).filter(Boolean).join(', ') || 'Spotify',
+          album: rawTrack.album?.name || '',
+          artworkUrl: rawTrack.album?.images?.[0]?.url || '',
+          durationMs: state.duration ?? rawTrack.duration_ms ?? 0,
+        }
+      : null;
+
+  return {
+    paused: state.paused,
+    positionMs: state.position ?? 0,
+    durationMs: state.duration ?? rawTrack?.duration_ms ?? 0,
+    track,
+  };
+}
+
 function loadSpotifySdkScript(): Promise<void> {
   if (typeof window === 'undefined') return Promise.reject(new Error('No window'));
   if (window.Spotify?.Player) return Promise.resolve();
@@ -36,6 +100,7 @@ function loadSpotifySdkScript(): Promise<void> {
 
   sdkLoadPromise = new Promise<void>((resolve, reject) => {
     const timeout = window.setTimeout(() => {
+      sdkLoadPromise = null;
       reject(new Error('Spotify Web Playback SDK timed out while loading.'));
     }, 10_000);
 
@@ -69,7 +134,7 @@ export interface SpotifySdkConnectResult {
 
 export async function connectSpotifyWebPlayer(
   getAccessToken: () => Promise<string | null>,
-  onStateChange?: (state: { paused: boolean; positionMs: number; durationMs: number }) => void,
+  onStateChange?: (state: SpotifySdkStateSnapshot) => void,
 ): Promise<SpotifySdkConnectResult> {
   if (activePlayer && activeDeviceId) {
     return { ok: true, deviceId: activeDeviceId };
@@ -112,6 +177,10 @@ export async function connectSpotifyWebPlayer(
       }
     });
 
+    player.addListener('not_ready', () => {
+      activeDeviceId = null;
+    });
+
     player.addListener('account_error', () => {
       finish({ ok: false, error: 'Spotify Premium is required for full-length in-browser Spotify playback.' });
     });
@@ -125,13 +194,9 @@ export async function connectSpotifyWebPlayer(
     });
 
     player.addListener('player_state_changed', (payload) => {
-      const state = payload as { paused?: boolean; position?: number; duration?: number } | null;
-      if (state && typeof state.paused === 'boolean') {
-        onStateChange?.({
-          paused: state.paused,
-          positionMs: state.position ?? 0,
-          durationMs: state.duration ?? 0,
-        });
+      const mapped = mapRawState(payload as RawSpotifyPlaybackState | null);
+      if (mapped) {
+        onStateChange?.(mapped);
       }
     });
 
@@ -145,6 +210,22 @@ export async function connectSpotifyWebPlayer(
       finish({ ok: false, error: 'Timed out waiting for Spotify Web Player to become ready.' });
     }, 9000);
   });
+}
+
+export async function activateSpotifyElement(): Promise<void> {
+  if (activePlayer?.activateElement) {
+    await activePlayer.activateElement().catch(() => {});
+  }
+}
+
+export async function getSpotifyWebPlayerState(): Promise<SpotifySdkStateSnapshot | null> {
+  if (!activePlayer?.getCurrentState) return null;
+  try {
+    const raw = await activePlayer.getCurrentState();
+    return mapRawState(raw);
+  } catch {
+    return null;
+  }
 }
 
 export function getSpotifyWebDeviceId(): string | null {
@@ -166,6 +247,18 @@ export async function toggleSpotifyWebPause(): Promise<void> {
 export async function pauseSpotifyWebPlayer(): Promise<void> {
   if (activePlayer) {
     await activePlayer.pause().catch(() => {});
+  }
+}
+
+export async function nextSpotifyWebTrack(): Promise<void> {
+  if (activePlayer?.nextTrack) {
+    await activePlayer.nextTrack().catch(() => {});
+  }
+}
+
+export async function previousSpotifyWebTrack(): Promise<void> {
+  if (activePlayer?.previousTrack) {
+    await activePlayer.previousTrack().catch(() => {});
   }
 }
 

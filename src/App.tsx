@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Disc3, ListMusic, MessageSquare, MonitorSpeaker, Radio, Send, Terminal, X } from 'lucide-react';
+import { Disc3, MessageSquare, MonitorSpeaker, Radio, Search, Send, Terminal, X } from 'lucide-react';
 import { DiscordPanel } from './components/DiscordPanel';
 import { EqualizerRack } from './components/EqualizerRack';
 import { LegalPage } from './components/LegalPage';
 import { MediaDeck } from './components/MediaDeck';
+import { MusicPickerDrawer } from './components/MusicPickerDrawer';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { PlatformHub } from './components/PlatformHub';
 import { PlaylistDrawer } from './components/PlaylistDrawer';
@@ -15,6 +16,8 @@ import {
   connectDiscordActivity,
   getInitialRoomIdFromUrl,
   isRunningInsideDiscord,
+  openDiscordExternalUrl,
+  updateDiscordRichPresence,
   type DiscordActivitySession,
 } from './lib/discordActivity';
 import {
@@ -26,9 +29,13 @@ import {
   VISUALIZER_MODES,
 } from './lib/skins';
 import {
+  activateSpotifyElement,
   connectSpotifyWebPlayer,
   disconnectSpotifyWebPlayer,
+  getSpotifyWebPlayerState,
+  nextSpotifyWebTrack,
   pauseSpotifyWebPlayer,
+  previousSpotifyWebTrack,
   seekSpotifyWebPlayer,
   setSpotifyWebVolume,
   toggleSpotifyWebPause,
@@ -46,8 +53,8 @@ import type {
   VisualizerMode,
 } from './types/player';
 
-type NavView = 'deck' | 'platforms' | 'discord' | 'catalog' | 'playlist' | 'terms' | 'privacy';
-type ActiveDrawer = 'none' | 'playlist' | 'eq' | 'settings' | 'commands';
+type NavView = 'deck' | 'platforms' | 'discord' | 'catalog' | 'terms' | 'privacy';
+type ActiveDrawer = 'none' | 'music' | 'playlist' | 'eq' | 'settings' | 'commands';
 
 function getInitialNavViewFromPath(): NavView {
   if (typeof window === 'undefined') return 'deck';
@@ -115,7 +122,7 @@ export default function App() {
   const [preamp, setPreamp] = useState(0);
   const [eqBands, setEqBands] = useState<number[]>(new Array(10).fill(0));
 
-  // OAuth Session Token kept strictly in React memory
+  // Spotify OAuth Session Token kept strictly in React memory
   const [sessionToken, setSessionToken] = useState<string | null>(null);
   const [platformStatus, setPlatformStatus] = useState<PlatformStatusResponse | null>(null);
   const [spotifyNowPlaying, setSpotifyNowPlaying] = useState<SpotifyNowPlaying | null>(null);
@@ -170,6 +177,8 @@ export default function App() {
   currentTrackIdRef.current = currentTrack.id;
   const isPlayingRef = useRef<boolean>(false);
   isPlayingRef.current = isPlaying;
+  const inputKindRef = useRef<AudioInputKind>(inputKind);
+  inputKindRef.current = inputKind;
 
   // Clean in-app toast notification
   const [toast, setToast] = useState<string | null>(null);
@@ -183,6 +192,8 @@ export default function App() {
     toastTimerRef.current = window.setTimeout(() => setToast(null), 5000);
   }, []);
 
+  const pendingRemoteTrackRef = useRef<Track | null>(null);
+
   // Bootstrap Discord Activity SDK immediately (never blocked on config fetch) & load public Discord setup URLs
   useEffect(() => {
     let cleanupSdk = () => {};
@@ -191,6 +202,17 @@ export default function App() {
     const unlockOnGesture = () => {
       void audioEngine.unlockAudio().then((unlocked) => {
         if (unlocked) {
+          const pending = pendingRemoteTrackRef.current;
+          if (pending && pending.audioUrl) {
+            pendingRemoteTrackRef.current = null;
+            void audioEngine
+              .playAudioUrl(pending.audioUrl)
+              .then(() => {
+                setInputKind('file-or-stream');
+                setIsPlaying(true);
+              })
+              .catch(() => {});
+          }
           window.removeEventListener('pointerdown', unlockOnGesture);
           window.removeEventListener('keydown', unlockOnGesture);
         }
@@ -204,10 +226,8 @@ export default function App() {
       if (first.synthPresetId) {
         audioEngine.playSynth(first.synthPresetId, first.durationSec);
         setIsPlaying(true);
-        if (audioEngine.isContextSuspended()) {
-          window.addEventListener('pointerdown', unlockOnGesture, { passive: true });
-          window.addEventListener('keydown', unlockOnGesture, { passive: true });
-        }
+        window.addEventListener('pointerdown', unlockOnGesture, { passive: true });
+        window.addEventListener('keydown', unlockOnGesture, { passive: true });
       }
     }
 
@@ -223,8 +243,7 @@ export default function App() {
 
     const initDiscord = async () => {
       try {
-        // Inside Discord, connect immediately using the eager SDK (only wait on config if outside discordsays.com)
-        const cfg = inDiscordNow ? null : await configPromise;
+        const cfg = await configPromise;
         if (cancelled) return;
 
         const { session, cleanup } = await connectDiscordActivity(cfg, (isPip) => {
@@ -253,31 +272,67 @@ export default function App() {
     };
   }, []);
 
-  const playRemoteTrack = useCallback(async (track: Track, shouldPlay: boolean) => {
-    setCurrentTrack(track);
-    setDurationSec(track.durationSec);
-    setCurrentSec(0);
-    if (!shouldPlay) {
-      audioEngine.stopAllPlayback();
-      setIsPlaying(false);
-      return;
-    }
-    if (track.platform === 'synth' && track.synthPresetId) {
-      audioEngine.playSynth(track.synthPresetId, track.durationSec);
-      setInputKind('synth');
-      setIsPlaying(true);
-      return;
-    }
-    if (track.audioUrl) {
-      try {
-        await audioEngine.playAudioUrl(track.audioUrl);
-        setInputKind('file-or-stream');
-        setIsPlaying(true);
-      } catch {
+  useEffect(() => {
+    if (!discordSession.inDiscord || !discordSession.ready) return;
+    void updateDiscordRichPresence(
+      isPlaying ? `${currentTrack.title} — ${currentTrack.artist}` : 'WMP Visualizer Paused',
+      discordSession.channelName ? `In ${discordSession.channelName}` : 'Discord VC',
+    );
+  }, [discordSession.inDiscord, discordSession.ready, discordSession.channelName, currentTrack.title, currentTrack.artist, isPlaying]);
+
+  const playRemoteTrack = useCallback(
+    async (track: Track, shouldPlay: boolean) => {
+      setCurrentTrack(track);
+      setDurationSec(track.durationSec || 30);
+      setCurrentSec(0);
+      pendingRemoteTrackRef.current = null;
+      if (!shouldPlay) {
+        audioEngine.stopAllPlayback();
         setIsPlaying(false);
+        return;
       }
-    }
-  }, []);
+
+      void audioEngine.unlockAudio();
+
+      if (track.platform === 'synth' && track.synthPresetId) {
+        audioEngine.playSynth(track.synthPresetId, track.durationSec);
+        setInputKind('synth');
+        setIsPlaying(true);
+        return;
+      }
+
+      let streamUrl = track.audioUrl;
+      if (!streamUrl && (track.platform === 'spotify' || track.platform === 'youtube' || track.platform === 'soundcloud')) {
+        try {
+          const cleanArtist = track.artist.split('·')[0].trim();
+          const resp = await fetch(`/api/catalog/search?q=${encodeURIComponent(`${track.title} ${cleanArtist}`)}`);
+          if (resp.ok) {
+            const data = (await resp.json()) as { tracks?: Array<{ previewUrl?: string }> };
+            const previewUrl = data.tracks?.find((t) => t.previewUrl)?.previewUrl;
+            if (previewUrl) {
+              streamUrl = `/api/audio-proxy?url=${encodeURIComponent(previewUrl)}`;
+            }
+          }
+        } catch {
+          // Ignore lookup errors
+        }
+      }
+
+      if (streamUrl) {
+        const resolvedTrack: Track = { ...track, audioUrl: streamUrl };
+        try {
+          await audioEngine.playAudioUrl(streamUrl);
+          setInputKind('file-or-stream');
+          setIsPlaying(true);
+        } catch {
+          pendingRemoteTrackRef.current = resolvedTrack;
+          setIsPlaying(false);
+          notify(`Click Play (or tap anywhere) to hear "${track.title}".`);
+        }
+      }
+    },
+    [notify],
+  );
 
   const handleRemoteRoomState = useCallback(
     (state: SharedRoomState, isInit: boolean) => {
@@ -317,7 +372,7 @@ export default function App() {
 
         if (targetTrack && targetTrack.id !== currentTrackIdRef.current) {
           void playRemoteTrack(targetTrack, state.isPlaying);
-        } else if (!isInit && typeof state.isPlaying === 'boolean' && state.isPlaying !== isPlayingRef.current) {
+        } else if (typeof state.isPlaying === 'boolean' && state.isPlaying !== isPlayingRef.current) {
           void audioEngine.togglePlayPause().then((nowPlaying) => setIsPlaying(nowPlaying));
         }
       } else {
@@ -326,7 +381,7 @@ export default function App() {
           if (demo) {
             void playRemoteTrack(demo, state.isPlaying);
           }
-        } else if (!isInit && typeof state.isPlaying === 'boolean' && state.isPlaying !== isPlayingRef.current) {
+        } else if (typeof state.isPlaying === 'boolean' && state.isPlaying !== isPlayingRef.current) {
           void audioEngine.togglePlayPause().then((nowPlaying) => setIsPlaying(nowPlaying));
         }
       }
@@ -566,30 +621,58 @@ export default function App() {
         }
       },
       (state) => {
-        setIsPlaying(!state.paused);
-        setCurrentSec(state.positionMs / 1000);
-        if (state.durationMs > 0) {
-          setDurationSec(state.durationMs / 1000);
+        if (inputKindRef.current === 'spotify-sync') {
+          setIsPlaying(!state.paused);
+          audioEngine.setSpotifySyncPlaying(!state.paused);
+          audioEngine.syncSpotifyPosition(state.positionMs);
+          setCurrentSec(state.positionMs / 1000);
+          if (state.durationMs > 0) {
+            setDurationSec(state.durationMs / 1000);
+          }
+          if (state.track) {
+            const sdkTrack = state.track;
+            setCurrentTrack((prev) => {
+              if (prev.spotifyUri === sdkTrack.uri && prev.title === sdkTrack.name) {
+                return prev;
+              }
+              return {
+                id: `sp-${sdkTrack.id}`,
+                title: sdkTrack.name,
+                artist: sdkTrack.artist,
+                album: sdkTrack.album,
+                durationSec: Math.max(1, Math.round(sdkTrack.durationMs / 1000)),
+                platform: 'spotify',
+                artworkUrl: sdkTrack.artworkUrl || prev.artworkUrl,
+                spotifyUri: sdkTrack.uri,
+                bpm: prev.bpm ?? 120,
+              };
+            });
+          }
         }
       },
     );
     if (res.ok && res.deviceId) {
       spotifyDeviceIdRef.current = res.deviceId;
       setSpotifyWebPlayerReady(true);
+    } else if (res.error) {
+      spotifyDeviceIdRef.current = null;
+      setSpotifyWebPlayerReady(false);
+      if (!isRunningInsideDiscord()) {
+        notify(res.error);
+      }
     }
-  }, []);
+  }, [notify]);
 
   const claimedExchangeIdsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     const handleOAuthPayload = async (data: {
       type?: string;
-      provider?: 'spotify' | 'soundcloud';
       exchangeId?: string | null;
       error?: string | null;
     }) => {
       if (data?.type === 'OAUTH_AUTH_ERROR') {
-        notify(`Could not connect ${data.provider ?? 'account'}: ${data.error || 'Authorization declined.'}`);
+        notify(`Could not connect Spotify: ${data.error || 'Authorization declined.'}`);
         return;
       }
       if (data?.type === 'OAUTH_AUTH_SUCCESS' && data.exchangeId) {
@@ -607,23 +690,18 @@ export default function App() {
           }
           const claimed = (await resp.json()) as {
             sessionToken: string;
-            provider: 'spotify' | 'soundcloud';
             profile?: { displayName?: string } | null;
           };
           setSessionToken(claimed.sessionToken);
           await refreshPlatformStatus(claimed.sessionToken);
-          if (claimed.provider === 'spotify') {
-            await refreshSpotifyNowPlaying(claimed.sessionToken);
-            void refreshSpotifyPlaylists(claimed.sessionToken);
-            void initSpotifyWebPlayer(claimed.sessionToken);
-          }
+          await refreshSpotifyNowPlaying(claimed.sessionToken);
+          void refreshSpotifyPlaylists(claimed.sessionToken);
+          void initSpotifyWebPlayer(claimed.sessionToken);
           notify(
-            `Connected to ${claimed.provider === 'spotify' ? 'Spotify' : 'SoundCloud'}${
-              claimed.profile?.displayName ? ` as ${claimed.profile.displayName}` : ''
-            }.`,
+            `Connected to Spotify${claimed.profile?.displayName ? ` as ${claimed.profile.displayName}` : ''}.`,
           );
         } catch {
-          notify('Failed to finalize account connection.');
+          notify('Failed to finalize Spotify connection.');
         }
       }
     };
@@ -634,7 +712,8 @@ export default function App() {
         origin !== window.location.origin &&
         !origin.endsWith('.run.app') &&
         !origin.endsWith('.ai.studio') &&
-        !origin.includes('localhost')
+        !origin.includes('localhost') &&
+        !origin.includes('127.0.0.1')
       ) {
         return;
       }
@@ -670,6 +749,8 @@ export default function App() {
       setDurationSec(track.durationSec || 30);
       setCurrentSec(0);
 
+      void audioEngine.unlockAudio();
+
       if (track.platform === 'synth' && track.synthPresetId) {
         void pauseSpotifyWebPlayer();
         audioEngine.playSynth(track.synthPresetId, track.durationSec);
@@ -680,13 +761,14 @@ export default function App() {
           trackTitle: track.title,
           trackArtist: track.artist,
           trackId: track.id,
+          activeTrack: track,
         });
         return;
       }
 
-      // Full-length Spotify Premium playback via Spotify Web Playback SDK when connected
       if (track.spotifyUri && sessionToken && spotifyDeviceIdRef.current) {
         try {
+          await activateSpotifyElement();
           const resp = await fetch('/api/spotify/play-uri', {
             method: 'POST',
             headers: {
@@ -709,11 +791,17 @@ export default function App() {
               trackTitle: track.title,
               trackArtist: track.artist,
               trackId: track.id,
+              activeTrack: track,
             });
             return;
+          } else {
+            const errData = (await resp.json().catch(() => ({}))) as { error?: string };
+            if (errData.error && !track.audioUrl) {
+              notify(errData.error);
+            }
           }
         } catch {
-          // Fall back smoothly to preview stream if available
+          // Fall back to preview stream if available
         }
       }
 
@@ -726,12 +814,15 @@ export default function App() {
           if (requestId !== playRequestIdRef.current) return;
           setInputKind('file-or-stream');
           setIsPlaying(true);
-          publishRoomUpdate({
-            isPlaying: true,
-            trackTitle: track.title,
-            trackArtist: track.artist,
-            trackId: track.id,
-          });
+          if (track.platform !== 'local' && !track.audioUrl.startsWith('blob:')) {
+            publishRoomUpdate({
+              isPlaying: true,
+              trackTitle: track.title,
+              trackArtist: track.artist,
+              trackId: track.id,
+              activeTrack: track,
+            });
+          }
         } catch {
           if (requestId !== playRequestIdRef.current) return;
           setIsPlaying(false);
@@ -740,8 +831,7 @@ export default function App() {
         return;
       }
 
-      // Fallback stream lookup for Spotify directory tracks when Spotify Premium Web Player isn't active
-      if (track.platform === 'spotify') {
+      if (track.platform === 'spotify' || track.platform === 'youtube' || track.platform === 'soundcloud') {
         try {
           void pauseSpotifyWebPlayer();
           const cleanArtist = track.artist.split('·')[0].trim();
@@ -752,8 +842,9 @@ export default function App() {
             const previewUrl = data.tracks?.find((t) => t.previewUrl)?.previewUrl;
             if (previewUrl) {
               const streamUrl = `/api/audio-proxy?url=${encodeURIComponent(previewUrl)}`;
-              setPlaylist((prev) => prev.map((t) => (t.id === track.id ? { ...t, audioUrl: streamUrl } : t)));
-              setCurrentTrack((prev) => (prev.id === track.id ? { ...prev, audioUrl: streamUrl } : prev));
+              const resolvedTrack: Track = { ...track, audioUrl: streamUrl };
+              setPlaylist((prev) => prev.map((t) => (t.id === track.id ? resolvedTrack : t)));
+              setCurrentTrack((prev) => (prev.id === track.id ? resolvedTrack : prev));
               setDurationSec(30);
               await audioEngine.playAudioUrl(streamUrl);
               if (requestId !== playRequestIdRef.current) return;
@@ -764,6 +855,7 @@ export default function App() {
                 trackTitle: track.title,
                 trackArtist: track.artist,
                 trackId: track.id,
+                activeTrack: resolvedTrack,
               });
               return;
             }
@@ -825,6 +917,10 @@ export default function App() {
   const handleNextRef = useRef<() => void>(() => {});
 
   const handleNext = useCallback(() => {
+    if (inputKind === 'spotify-sync' && spotifyDeviceIdRef.current && playlist.every((t) => t.platform === 'synth')) {
+      void nextSpotifyWebTrack();
+      return;
+    }
     if (playlist.length === 0) {
       if (activeRoomId && roomConnected) {
         sendRoomCommand('V!Next');
@@ -843,11 +939,15 @@ export default function App() {
       } while (nextIdx === idx);
     }
     void playTrack(playlist[nextIdx]);
-  }, [activeRoomId, roomConnected, sendRoomCommand, playlist, repeat, shuffle, currentTrack, playTrack]);
+  }, [inputKind, activeRoomId, roomConnected, sendRoomCommand, playlist, repeat, shuffle, currentTrack, playTrack]);
 
   handleNextRef.current = handleNext;
 
   const handlePrev = useCallback(() => {
+    if (inputKind === 'spotify-sync' && spotifyDeviceIdRef.current && playlist.every((t) => t.platform === 'synth')) {
+      void previousSpotifyWebTrack();
+      return;
+    }
     if (playlist.length === 0) {
       if (activeRoomId && roomConnected) {
         sendRoomCommand('V!Prev');
@@ -857,7 +957,7 @@ export default function App() {
     const idx = playlist.findIndex((t) => t.id === currentTrack.id);
     const prevIdx = idx <= 0 ? playlist.length - 1 : idx - 1;
     void playTrack(playlist[prevIdx]);
-  }, [activeRoomId, roomConnected, sendRoomCommand, playlist, currentTrack, playTrack]);
+  }, [inputKind, activeRoomId, roomConnected, sendRoomCommand, playlist, currentTrack, playTrack]);
 
   useEffect(() => {
     audioEngine.setCallbacks({
@@ -873,16 +973,28 @@ export default function App() {
   useEffect(() => {
     if (!isPlaying) return;
     const timer = window.setInterval(() => {
-      if (inputKind === 'spotify-sync' || inputKind === 'tab-capture' || inputKind === 'mic-capture') {
-        setCurrentSec((prev) => {
-          const next = prev + 0.25;
-          if (inputKind === 'spotify-sync' && durationSec > 0 && next >= durationSec) {
-            // Auto-advance when a Spotify Web Player track reaches the end
-            window.setTimeout(() => handleNextRef.current(), 0);
-            return durationSec;
-          }
-          return next;
-        });
+      if (inputKind === 'spotify-sync') {
+        if (spotifyDeviceIdRef.current) {
+          void getSpotifyWebPlayerState().then((sdkState) => {
+            if (!sdkState) return;
+            audioEngine.syncSpotifyPosition(sdkState.positionMs);
+            setCurrentSec(sdkState.positionMs / 1000);
+            if (sdkState.durationMs > 0) {
+              setDurationSec(sdkState.durationMs / 1000);
+            }
+            const sdkPlaying = !sdkState.paused;
+            if (sdkPlaying !== isPlayingRef.current) {
+              setIsPlaying(sdkPlaying);
+              audioEngine.setSpotifySyncPlaying(sdkPlaying);
+            }
+          });
+        } else {
+          setCurrentSec((prev) => Math.min(durationSec || prev + 0.25, prev + 0.25));
+        }
+        return;
+      }
+      if (inputKind === 'tab-capture' || inputKind === 'mic-capture') {
+        setCurrentSec((prev) => prev + 0.25);
         return;
       }
       const timing = audioEngine.getTiming();
@@ -893,6 +1005,17 @@ export default function App() {
     }, 250);
     return () => window.clearInterval(timer);
   }, [isPlaying, inputKind, durationSec]);
+
+  useEffect(() => {
+    if (!sessionToken) return;
+    if (navView !== 'platforms' && !(inputKind === 'spotify-sync' && !spotifyDeviceIdRef.current)) {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      void refreshSpotifyNowPlaying();
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [sessionToken, navView, inputKind, refreshSpotifyNowPlaying]);
 
   const handleStartTabCapture = async () => {
     const res = await audioEngine.startTabAudioCapture();
@@ -913,23 +1036,23 @@ export default function App() {
     notify('Capturing live tab audio from your music platform.');
   };
 
-  const handleStartMicCapture = async () => {
-    const res = await audioEngine.startMicCapture();
+  const handleStartMicCapture = async (opts?: { deviceId?: string; protectVoiceMic?: boolean }) => {
+    const res = await audioEngine.startMicCapture(opts);
     if (!res.ok) {
-      notify(res.error || 'Microphone capture did not start.');
+      notify(res.error || 'Audio input capture did not start.');
       return;
     }
     setInputKind('mic-capture');
     setIsPlaying(true);
     setCurrentTrack({
       id: 'live-mic-capture',
-      title: res.label || 'Microphone / Line-In Input',
-      artist: 'Live External Audio',
+      title: res.label || 'Line-In / Audio Input',
+      artist: 'Live External Audio (Echo-Free)',
       durationSec: 0,
       platform: 'live-capture',
     });
     setNavView('deck');
-    notify('Microphone / Line-In active.');
+    notify('Live audio input active (visual-only, zero speaker/mic echo).');
   };
 
   const handleStopCapture = () => {
@@ -940,25 +1063,100 @@ export default function App() {
     notify('Live audio capture stopped.');
   };
 
-  const handleConnectOAuth = async (provider: 'spotify' | 'soundcloud') => {
-    // Open popup synchronously on click gesture so browsers don't block it after await
-    const popup = window.open('about:blank', `pulseamp_${provider}_oauth`, 'width=560,height=720');
+  const spotifyPollTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (spotifyPollTimerRef.current) {
+        window.clearInterval(spotifyPollTimerRef.current);
+      }
+    };
+  }, []);
+
+  const startSpotifyStatePolling = useCallback(
+    (oauthState: string) => {
+      if (spotifyPollTimerRef.current) {
+        window.clearInterval(spotifyPollTimerRef.current);
+        spotifyPollTimerRef.current = null;
+      }
+      let attempts = 0;
+      spotifyPollTimerRef.current = window.setInterval(() => {
+        attempts += 1;
+        if (attempts > 80) {
+          if (spotifyPollTimerRef.current) {
+            window.clearInterval(spotifyPollTimerRef.current);
+            spotifyPollTimerRef.current = null;
+          }
+          return;
+        }
+        void fetch(`/api/auth/spotify/poll?state=${encodeURIComponent(oauthState)}`)
+          .then(async (resp) => {
+            if (!resp.ok) return;
+            const res = (await resp.json()) as {
+              status?: 'pending' | 'complete' | 'error' | 'expired';
+              sessionToken?: string;
+              profile?: { displayName?: string } | null;
+              error?: string;
+            };
+            if (res.status === 'complete' && res.sessionToken) {
+              if (spotifyPollTimerRef.current) {
+                window.clearInterval(spotifyPollTimerRef.current);
+                spotifyPollTimerRef.current = null;
+              }
+              setSessionToken(res.sessionToken);
+              await refreshPlatformStatus(res.sessionToken);
+              await refreshSpotifyNowPlaying(res.sessionToken);
+              void refreshSpotifyPlaylists(res.sessionToken);
+              void initSpotifyWebPlayer(res.sessionToken);
+              notify(
+                `Connected to Spotify${res.profile?.displayName ? ` as ${res.profile.displayName}` : ''}.`,
+              );
+            } else if (res.status === 'error' || res.status === 'expired') {
+              if (spotifyPollTimerRef.current) {
+                window.clearInterval(spotifyPollTimerRef.current);
+                spotifyPollTimerRef.current = null;
+              }
+              if (res.error) notify(`Could not connect Spotify: ${res.error}`);
+            }
+          })
+          .catch(() => {});
+      }, 1500);
+    },
+    [initSpotifyWebPlayer, notify, refreshPlatformStatus, refreshSpotifyNowPlaying, refreshSpotifyPlaylists],
+  );
+
+  const handleConnectSpotify = async () => {
+    const insideDiscord = discordSession.inDiscord || isRunningInsideDiscord();
+    const popup = insideDiscord ? null : window.open('about:blank', 'pulseamp_spotify_oauth', 'width=560,height=720');
     try {
-      const resp = await fetch(`/api/auth/${provider}/url`, {
+      const resp = await fetch('/api/auth/spotify/url', {
         headers: sessionToken ? { Authorization: `Bearer ${sessionToken}` } : undefined,
       });
       const data = (await resp.json()) as {
         configured?: boolean;
         url?: string;
+        state?: string;
         requiredEnvVars?: string[];
       };
 
       if (!data.configured || !data.url) {
         popup?.close();
         notify(
-          `${provider === 'spotify' ? 'Spotify' : 'SoundCloud'} OAuth requires ${data.requiredEnvVars?.join(' and ')} in Secrets. See Platforms for the exact Callback URL.`,
+          `Spotify OAuth requires ${data.requiredEnvVars?.join(' and ') || 'SPOTIFY_CLIENT_ID'} in your server environment.`,
         );
-        setNavView('platforms');
+        return;
+      }
+
+      if (data.state) {
+        startSpotifyStatePolling(data.state);
+      }
+
+      if (insideDiscord) {
+        const opened = await openDiscordExternalUrl(data.url);
+        if (!opened) {
+          window.open(data.url, '_blank', 'noopener,noreferrer');
+        }
+        notify('Finish signing in to Spotify in your browser — this Activity will connect automatically.');
         return;
       }
 
@@ -969,26 +1167,24 @@ export default function App() {
       }
     } catch {
       popup?.close();
-      notify('Could not initialize authorization flow.');
+      notify('Could not initialize Spotify authorization flow.');
     }
   };
 
-  const handleDisconnectOAuth = async (provider: 'spotify' | 'soundcloud') => {
+  const handleDisconnectSpotify = async () => {
     if (sessionToken) {
-      await fetch(`/api/auth/${provider}/disconnect`, {
+      await fetch('/api/auth/spotify/disconnect', {
         method: 'POST',
         headers: { Authorization: `Bearer ${sessionToken}` },
       }).catch(() => {});
     }
-    if (provider === 'spotify') {
-      setSpotifyNowPlaying(null);
-      setSpotifyPlaylists([]);
-      setSpotifyWebPlayerReady(false);
-      spotifyDeviceIdRef.current = null;
-      disconnectSpotifyWebPlayer();
-    }
+    setSpotifyNowPlaying(null);
+    setSpotifyPlaylists([]);
+    setSpotifyWebPlayerReady(false);
+    spotifyDeviceIdRef.current = null;
+    disconnectSpotifyWebPlayer();
     await refreshPlatformStatus();
-    notify(`Disconnected ${provider === 'spotify' ? 'Spotify' : 'SoundCloud'}.`);
+    notify('Disconnected Spotify.');
   };
 
   const handleSpotifyControl = async (action: 'play' | 'pause' | 'next' | 'previous') => {
@@ -1045,14 +1241,23 @@ export default function App() {
   };
 
   const handleTogglePlay = async () => {
+    void audioEngine.unlockAudio();
+    if (pendingRemoteTrackRef.current) {
+      const pending = pendingRemoteTrackRef.current;
+      pendingRemoteTrackRef.current = null;
+      await playTrack(pending);
+      return;
+    }
     if (inputKind === 'tab-capture' || inputKind === 'mic-capture') {
       handleStopCapture();
       return;
     }
     if (inputKind === 'spotify-sync' && spotifyDeviceIdRef.current) {
+      await activateSpotifyElement();
       await toggleSpotifyWebPause();
       const next = !isPlaying;
       setIsPlaying(next);
+      audioEngine.setSpotifySyncPlaying(next);
       publishRoomUpdate({ isPlaying: next });
       return;
     }
@@ -1073,6 +1278,7 @@ export default function App() {
   };
 
   const handleStop = () => {
+    pendingRemoteTrackRef.current = null;
     void pauseSpotifyWebPlayer();
     audioEngine.stopAllPlayback();
     setIsPlaying(false);
@@ -1155,7 +1361,7 @@ export default function App() {
     setPlaylist((prev) => prev.filter((t) => t.id !== id));
   };
 
-  const handleToggleDrawer = (drawer: 'playlist' | 'eq' | 'settings' | 'commands') => {
+  const handleToggleDrawer = (drawer: 'music' | 'playlist' | 'eq' | 'settings' | 'commands') => {
     setActiveDrawer((prev) => (prev === drawer ? 'none' : drawer));
   };
 
@@ -1256,9 +1462,9 @@ export default function App() {
 
   const isDiscordStage = discordSession.inDiscord || discordPreviewMode;
   const stageRoomLabel = discordSession.inDiscord
-    ? discordSession.channelName || 'Discord Voice'
+    ? `${discordSession.channelName || 'Discord Voice'} (${roomConnected ? 'Synced' : 'Connecting...'})`
     : activeRoomId
-      ? `Room: ${activeRoomId}`
+      ? `Room: ${activeRoomId} (${roomConnected ? 'Synced' : 'Connecting...'})`
       : discordPreviewMode
         ? 'Discord VC Preview'
         : null;
@@ -1510,9 +1716,45 @@ export default function App() {
           onExitDiscordPreview={discordPreviewMode && !discordSession.inDiscord ? () => setDiscordPreviewMode(false) : undefined}
           onQuickStartDemo={() => void playTrack(currentTrack)}
         >
-          {/* Floating VC Drawer Tray directly above the beveled ribbon (only when user opens V!, Queue, EQ, or Paint Tray) */}
+          {/* Floating VC Drawer Tray directly above the beveled ribbon (Music, V!, Queue, EQ, or Paint Tray) */}
           {activeDrawer !== 'none' && (
-            <div className="max-h-[46vh] overflow-y-auto bg-black/90 backdrop-blur-xl border-t border-white/15 p-3">
+            <div className="max-h-[48vh] overflow-y-auto bg-black/90 backdrop-blur-xl border-t border-white/15 p-3">
+              {activeDrawer === 'music' && (
+                <MusicPickerDrawer
+                  skin={skin}
+                  inDiscord={discordSession.inDiscord}
+                  sessionToken={sessionToken}
+                  platformStatus={platformStatus}
+                  spotifyNowPlaying={spotifyNowPlaying}
+                  spotifyPlaylists={spotifyPlaylists}
+                  loadingSpotifyPlaylists={loadingSpotifyPlaylists}
+                  importingPlaylistId={importingPlaylistId}
+                  onConnectSpotify={() => void handleConnectSpotify()}
+                  onDisconnectSpotify={() => void handleDisconnectSpotify()}
+                  onRefreshSpotify={() => void refreshSpotifyNowPlaying()}
+                  onRefreshSpotifyPlaylists={() => void refreshSpotifyPlaylists()}
+                  onImportSpotifyPlaylist={(pl) => {
+                    void handleImportSpotifyPlaylist(pl);
+                    setActiveDrawer('none');
+                  }}
+                  onSyncSpotifyVisualizer={handleSyncSpotifyVisualizer}
+                  onPlayTrack={(track) => {
+                    void playTrack(track);
+                    setActiveDrawer('none');
+                  }}
+                  onAddTrackToQueue={handleAddTrackToQueue}
+                  onImportTrackList={(tracks, name) => {
+                    handleImportTrackList(tracks, name);
+                    setActiveDrawer('none');
+                  }}
+                  onUploadFiles={(files) => {
+                    handleUploadFiles(files);
+                    setActiveDrawer('none');
+                  }}
+                  onNotify={notify}
+                  onClose={() => setActiveDrawer('none')}
+                />
+              )}
               {activeDrawer === 'commands' && commandsDrawerPanel}
               {activeDrawer === 'playlist' && (
                 <PlaylistDrawer
@@ -1520,12 +1762,8 @@ export default function App() {
                   tracks={playlist}
                   currentTrackId={currentTrack.id}
                   isPlaying={isPlaying}
-                  sessionToken={sessionToken}
-                  spotifyConnected={Boolean(platformStatus?.spotify.connected)}
                   onSelectTrack={(track) => void playTrack(track)}
-                  onAddTrackToQueue={handleAddTrackToQueue}
-                  onConnectSpotify={() => void handleConnectOAuth('spotify')}
-                  onNotify={notify}
+                  onOpenSpotifySearch={() => setActiveDrawer('music')}
                   onRemoveTrack={handleRemoveTrack}
                   onUploadFiles={handleUploadFiles}
                 />
@@ -1582,14 +1820,13 @@ export default function App() {
             WMP Visualizer
           </button>
 
-          <nav className="hidden md:flex items-center gap-7 text-sm font-medium">
+          <nav aria-label="Primary navigation" className="hidden md:flex items-center gap-7 text-sm font-medium">
             {(
               [
                 { id: 'deck', label: 'Now Playing' },
                 { id: 'discord', label: 'Discord' },
                 { id: 'platforms', label: 'Platforms' },
                 { id: 'catalog', label: 'Apple Music' },
-                { id: 'playlist', label: 'Playlist' },
               ] as const
             ).map((item) => {
               const active = navView === item.id;
@@ -1664,6 +1901,7 @@ export default function App() {
         {/* NOW PLAYING: Serene, Full-Focus Windows Media Player Window */}
         {navView === 'deck' && (
           <div className="flex-1 flex flex-col gap-4">
+            <h1 className="sr-only">WMP Visualizer Now Playing</h1>
             <div className="flex-1 flex flex-col lg:flex-row gap-4 min-h-0">
               <VisualizerStage
                 mode={visualizerMode}
@@ -1694,18 +1932,52 @@ export default function App() {
                     tracks={playlist}
                     currentTrackId={currentTrack.id}
                     isPlaying={isPlaying}
-                    sessionToken={sessionToken}
-                    spotifyConnected={Boolean(platformStatus?.spotify.connected)}
                     onSelectTrack={(track) => void playTrack(track)}
-                    onAddTrackToQueue={handleAddTrackToQueue}
-                    onConnectSpotify={() => void handleConnectOAuth('spotify')}
-                    onNotify={notify}
+                    onOpenSpotifySearch={() => navigateTo('platforms')}
                     onRemoveTrack={handleRemoveTrack}
                     onUploadFiles={handleUploadFiles}
                   />
                 </div>
               )}
             </div>
+
+            {/* Optional On-Demand Play Music Drawer */}
+            {activeDrawer === 'music' && (
+              <MusicPickerDrawer
+                skin={skin}
+                inDiscord={discordSession.inDiscord}
+                sessionToken={sessionToken}
+                platformStatus={platformStatus}
+                spotifyNowPlaying={spotifyNowPlaying}
+                spotifyPlaylists={spotifyPlaylists}
+                loadingSpotifyPlaylists={loadingSpotifyPlaylists}
+                importingPlaylistId={importingPlaylistId}
+                onConnectSpotify={() => void handleConnectSpotify()}
+                onDisconnectSpotify={() => void handleDisconnectSpotify()}
+                onRefreshSpotify={() => void refreshSpotifyNowPlaying()}
+                onRefreshSpotifyPlaylists={() => void refreshSpotifyPlaylists()}
+                onImportSpotifyPlaylist={(pl) => {
+                  void handleImportSpotifyPlaylist(pl);
+                  setActiveDrawer('none');
+                }}
+                onSyncSpotifyVisualizer={handleSyncSpotifyVisualizer}
+                onPlayTrack={(track) => {
+                  void playTrack(track);
+                  setActiveDrawer('none');
+                }}
+                onAddTrackToQueue={handleAddTrackToQueue}
+                onImportTrackList={(tracks, name) => {
+                  handleImportTrackList(tracks, name);
+                  setActiveDrawer('none');
+                }}
+                onUploadFiles={(files) => {
+                  handleUploadFiles(files);
+                  setActiveDrawer('none');
+                }}
+                onNotify={notify}
+                onClose={() => setActiveDrawer('none')}
+              />
+            )}
 
             {/* Optional On-Demand V! Commands Bar */}
             {activeDrawer === 'commands' && commandsDrawerPanel}
@@ -1778,12 +2050,13 @@ export default function App() {
               loadingSpotifyPlaylists={loadingSpotifyPlaylists}
               importingPlaylistId={importingPlaylistId}
               spotifyWebPlayerReady={spotifyWebPlayerReady}
+              inDiscord={discordSession.inDiscord}
               inputKind={inputKind}
               onStartTabCapture={() => void handleStartTabCapture()}
-              onStartMicCapture={() => void handleStartMicCapture()}
+              onStartMicCapture={(opts) => void handleStartMicCapture(opts)}
               onStopCapture={handleStopCapture}
-              onConnectOAuth={(provider) => void handleConnectOAuth(provider)}
-              onDisconnectOAuth={(provider) => void handleDisconnectOAuth(provider)}
+              onConnectSpotify={() => void handleConnectSpotify()}
+              onDisconnectSpotify={() => void handleDisconnectSpotify()}
               onRefreshSpotify={() => void refreshSpotifyNowPlaying()}
               onRefreshSpotifyPlaylists={() => void refreshSpotifyPlaylists()}
               onImportSpotifyPlaylist={(pl) => void handleImportSpotifyPlaylist(pl)}
@@ -1797,30 +2070,6 @@ export default function App() {
               onImportTrackList={handleImportTrackList}
               onUploadFiles={handleUploadFiles}
               onNotify={notify}
-            />
-            <div className={`border ${skin.chassisBorder} rounded-lg overflow-hidden`}>{transportBar}</div>
-          </div>
-        )}
-
-        {/* PLAYLIST VIEW */}
-        {navView === 'playlist' && (
-          <div className="space-y-5">
-            <PlaylistDrawer
-              skin={skin}
-              tracks={playlist}
-              currentTrackId={currentTrack.id}
-              isPlaying={isPlaying}
-              sessionToken={sessionToken}
-              spotifyConnected={Boolean(platformStatus?.spotify.connected)}
-              onSelectTrack={(track) => {
-                void playTrack(track);
-                navigateTo('deck');
-              }}
-              onAddTrackToQueue={handleAddTrackToQueue}
-              onConnectSpotify={() => void handleConnectOAuth('spotify')}
-              onNotify={notify}
-              onRemoveTrack={handleRemoveTrack}
-              onUploadFiles={handleUploadFiles}
             />
             <div className={`border ${skin.chassisBorder} rounded-lg overflow-hidden`}>{transportBar}</div>
           </div>
@@ -1875,7 +2124,7 @@ export default function App() {
               { id: 'deck', label: 'Now Playing', Icon: Disc3 },
               { id: 'discord', label: 'Discord', Icon: MessageSquare },
               { id: 'platforms', label: 'Platforms', Icon: Radio },
-              { id: 'playlist', label: 'Playlist', Icon: ListMusic },
+              { id: 'catalog', label: 'Apple Music', Icon: Search },
             ] as const
           ).map(({ id, label, Icon }) => {
             const active = navView === id;

@@ -323,14 +323,6 @@ export function getPlatformLabel(platform: Track['platform']): string {
       return 'SoundCloud';
     case 'youtube':
       return 'YouTube Music';
-    case 'tidal':
-      return 'Tidal';
-    case 'bandcamp':
-      return 'Bandcamp';
-    case 'amazon-music':
-      return 'Amazon Music';
-    case 'deezer':
-      return 'Deezer';
     case 'live-capture':
       return 'Live Audio';
     case 'local':

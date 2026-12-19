@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { RoomParticipant, SharedRoomState, VisualizerColorId, VisualizerMode } from '../types/player';
+import { isRunningInsideDiscord } from '../lib/discordActivity';
+import type { RoomParticipant, RoomQueueTrack, SharedRoomState, VisualizerColorId, VisualizerMode } from '../types/player';
 
 export interface RoomStatePatch {
   visualizerMode?: VisualizerMode;
@@ -9,6 +10,7 @@ export interface RoomStatePatch {
   trackTitle?: string;
   trackArtist?: string;
   trackId?: string;
+  activeTrack?: RoomQueueTrack;
 }
 
 interface UseRoomSyncOptions {
@@ -57,7 +59,9 @@ export function useRoomSync({
     const connect = () => {
       if (closed) return;
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const url = `${proto}//${window.location.host}/ws/room`;
+      const inDiscord = isRunningInsideDiscord();
+      const wsPath = inDiscord && reconnectAttempt % 2 === 1 ? '/.proxy/ws/room' : '/ws/room';
+      const url = `${proto}//${window.location.host}${wsPath}`;
 
       let ws: WebSocket;
       try {

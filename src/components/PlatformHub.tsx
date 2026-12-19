@@ -1,8 +1,5 @@
-import { useState, type FormEvent } from 'react';
+import { useEffect, useId, useState, type FormEvent } from 'react';
 import {
-  Check,
-  ChevronDown,
-  ChevronUp,
   Copy,
   Disc3,
   ExternalLink,
@@ -18,6 +15,7 @@ import {
   SkipForward,
   Upload,
 } from 'lucide-react';
+import { audioEngine } from '../lib/audioEngine';
 import type { PlayerSkinConfig } from '../lib/skins';
 import type {
   AudioInputKind,
@@ -38,12 +36,13 @@ interface PlatformHubProps {
   loadingSpotifyPlaylists?: boolean;
   importingPlaylistId?: string | null;
   spotifyWebPlayerReady?: boolean;
+  inDiscord?: boolean;
   inputKind: AudioInputKind;
   onStartTabCapture: () => void;
-  onStartMicCapture: () => void;
+  onStartMicCapture: (opts?: { deviceId?: string; protectVoiceMic?: boolean }) => void;
   onStopCapture: () => void;
-  onConnectOAuth: (provider: 'spotify' | 'soundcloud') => void;
-  onDisconnectOAuth: (provider: 'spotify' | 'soundcloud') => void;
+  onConnectSpotify: () => void;
+  onDisconnectSpotify: () => void;
   onRefreshSpotify: () => void;
   onRefreshSpotifyPlaylists?: () => void;
   onImportSpotifyPlaylist?: (playlist: SpotifyPlaylistSummary) => void;
@@ -66,12 +65,13 @@ export function PlatformHub({
   loadingSpotifyPlaylists = false,
   importingPlaylistId = null,
   spotifyWebPlayerReady = false,
+  inDiscord = false,
   inputKind,
   onStartTabCapture,
   onStartMicCapture,
   onStopCapture,
-  onConnectOAuth,
-  onDisconnectOAuth,
+  onConnectSpotify,
+  onDisconnectSpotify,
   onRefreshSpotify,
   onRefreshSpotifyPlaylists,
   onImportSpotifyPlaylist,
@@ -98,19 +98,15 @@ export function PlatformHub({
   const [spotifySearchResults, setSpotifySearchResults] = useState<Track[]>([]);
   const [searchingSpotifyDir, setSearchingSpotifyDir] = useState(false);
   const [spotifyDirError, setSpotifyDirError] = useState<string | null>(null);
+  const [audioInputs, setAudioInputs] = useState<Array<{ deviceId: string; label: string }>>([]);
+  const [selectedInputId, setSelectedInputId] = useState('');
+  const [protectVoiceMic, setProtectVoiceMic] = useState(true);
+  const inputSelectId = useId();
+  const protectCheckboxId = useId();
 
-  const [showDevSetup, setShowDevSetup] = useState(false);
-  const [copiedKey, setCopiedKey] = useState<string | null>(null);
-
-  const copyText = async (key: string, value: string) => {
-    try {
-      await navigator.clipboard.writeText(value);
-      setCopiedKey(key);
-      window.setTimeout(() => setCopiedKey(null), 2000);
-    } catch {
-      onNotify('Could not copy automatically. Please select and copy the link manually.');
-    }
-  };
+  useEffect(() => {
+    void audioEngine.listAudioInputs().then(setAudioInputs);
+  }, []);
 
   const handleResolveLink = async (e: FormEvent) => {
     e.preventDefault();
@@ -129,7 +125,10 @@ export function PlatformHub({
       });
       const data = (await resp.json()) as { resolved?: ResolvedLink; error?: string };
       if (!resp.ok || !data.resolved) {
-        setLinkError(data.error || 'Could not load that link. Try a song or playlist link from Spotify, Apple Music, SoundCloud, or YouTube.');
+        setLinkError(
+          data.error ||
+            'Could not load that link. Try a song or playlist URL from Spotify, Apple Music, SoundCloud, or YouTube.',
+        );
         setResolvedLink(null);
       } else {
         setResolvedLink(data.resolved);
@@ -239,7 +238,6 @@ export function PlatformHub({
 
   const isCapturing = inputKind === 'tab-capture' || inputKind === 'mic-capture';
 
-  // Apple Music Live Search Tab
   if (activeTab === 'catalog') {
     const quickQueries = ['Daft Punk', 'The Chemical Brothers', 'Massive Attack', 'Aphex Twin', 'Air', 'Portishead'];
 
@@ -247,30 +245,33 @@ export function PlatformHub({
       <section className={`border ${skin.chassisBorder} ${skin.panelBg} rounded-lg p-5 sm:p-6`}>
         <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 pb-4 border-b border-white/10">
           <div>
-            <h2 className="font-display text-lg font-bold text-white">Apple Music Search</h2>
+            <h1 className="font-display text-lg font-bold text-white">Apple Music Preview Search</h1>
             <p className="mt-1 text-sm text-slate-400">
-              Search any song or artist and play it straight into the visualizer.
+              Search any song or artist and play 30-second previews straight into the visualizer.
             </p>
           </div>
-          <form onSubmit={handleCatalogSearch} className="flex items-center gap-2 w-full sm:w-auto">
-            <div className="relative flex-1 sm:w-72">
-              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-              <input
-                type="text"
-                value={catalogQuery}
-                onChange={(e) => setCatalogQuery(e.target.value)}
-                placeholder="Search artist or song..."
-                className="w-full pl-9 pr-3 py-2 text-sm bg-black/50 border border-white/15 rounded-sm text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-white/40"
-              />
-            </div>
-            <button
-              type="submit"
-              disabled={searchingCatalog}
-              className={`min-h-[38px] px-4 py-2 text-xs font-semibold rounded-sm cursor-pointer whitespace-nowrap shrink-0 ${skin.accentBgClass} disabled:opacity-60`}
-            >
-              {searchingCatalog ? 'Searching...' : 'Search'}
-            </button>
-          </form>
+          <search className="w-full sm:w-auto">
+            <form onSubmit={handleCatalogSearch} className="flex items-center gap-2 w-full sm:w-auto">
+              <div className="relative flex-1 sm:w-72">
+                <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="search"
+                  value={catalogQuery}
+                  onChange={(e) => setCatalogQuery(e.target.value)}
+                  placeholder="Search artist or song..."
+                  aria-label="Search Apple Music catalog"
+                  className="w-full pl-9 pr-3 py-2 text-sm bg-black/50 border border-white/15 rounded-sm text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-white/40"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={searchingCatalog}
+                className={`min-h-[38px] px-4 py-2 text-xs font-semibold rounded-sm cursor-pointer whitespace-nowrap shrink-0 ${skin.accentBgClass} disabled:opacity-60`}
+              >
+                {searchingCatalog ? 'Searching...' : 'Search'}
+              </button>
+            </form>
+          </search>
         </div>
 
         <div className="mt-3 flex flex-wrap items-center gap-3 text-xs">
@@ -312,7 +313,7 @@ export function PlatformHub({
 
         {hasSearched && !searchingCatalog && catalogTracks.length === 0 && !catalogError && (
           <p className="mt-6 text-sm text-slate-400 text-center py-8">
-            No songs found for "{catalogQuery}". Try another artist or title.
+            No songs found for &ldquo;{catalogQuery}&rdquo;. Try another artist or title.
           </p>
         )}
 
@@ -328,6 +329,9 @@ export function PlatformHub({
                     <img
                       src={track.artworkUrl}
                       alt={`${track.title} album art`}
+                      width={40}
+                      height={40}
+                      loading="lazy"
                       referrerPolicy="no-referrer"
                       className="w-10 h-10 rounded-xs object-cover shrink-0 bg-slate-900"
                     />
@@ -376,172 +380,23 @@ export function PlatformHub({
     );
   }
 
-  // Simplified, Everyday-User Platforms View
-  const needsOAuthSetup =
-    platformStatus && (!platformStatus.spotify.configured || !platformStatus.soundcloud.configured);
-
   return (
     <div className="max-w-4xl mx-auto w-full space-y-5">
-      {/* 1. Primary Simple Action: Listen from Any Music App */}
-      <section className={`border ${skin.chassisBorder} ${skin.panelBg} rounded-lg p-6`}>
-        <div className="flex flex-col md:flex-row md:items-center justify-between gap-5">
-          <div className="space-y-1.5">
-            <h2 className="font-display text-xl font-bold text-white">
-              Listen from Any Music App
-            </h2>
-            <p className="text-sm text-slate-300 max-w-xl">
-              Play your music in another tab and connect it in one click. Works with Spotify, Apple Music, SoundCloud, YouTube Music, Tidal, Amazon Music, and Bandcamp.
-            </p>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2.5 shrink-0">
-            {isCapturing ? (
-              <button
-                type="button"
-                onClick={onStopCapture}
-                className="min-h-[44px] px-5 py-2.5 text-sm font-semibold rounded-sm bg-red-600 hover:bg-red-500 text-white cursor-pointer whitespace-nowrap"
-              >
-                Stop Listening
-              </button>
-            ) : (
-              <>
-                <button
-                  type="button"
-                  onClick={onStartTabCapture}
-                  className={`min-h-[44px] inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold rounded-sm cursor-pointer whitespace-nowrap ${skin.accentBgClass}`}
-                >
-                  <MonitorSpeaker className="w-4 h-4" />
-                  <span>Listen to Browser Tab</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={onStartMicCapture}
-                  className={`min-h-[44px] inline-flex items-center gap-2 px-4 py-2.5 text-sm font-medium rounded-sm cursor-pointer whitespace-nowrap ${skin.buttonBg} ${skin.buttonText} bevel-btn`}
-                >
-                  <Mic className="w-4 h-4" />
-                  <span>Use Microphone</span>
-                </button>
-              </>
-            )}
-          </div>
-        </div>
-      </section>
-
-      {/* 2. Two Everyday Options: Paste a Song Link OR Open Local Music Files */}
-      <div className="grid grid-cols-1 md:grid-cols-12 gap-5">
-        <section className={`md:col-span-7 border ${skin.chassisBorder} ${skin.panelBg} rounded-lg p-5`}>
-          <h3 className="font-display text-base font-bold text-white">Paste a Song or Playlist Link</h3>
-          <p className="mt-1 text-xs text-slate-400">
-            Paste a Spotify playlist/album, Apple Music album, YouTube playlist, or any song link to queue and play automatically.
-          </p>
-
-          <form onSubmit={handleResolveLink} className="mt-3.5 flex gap-2">
-            <div className="relative flex-1">
-              <Link2 className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-              <input
-                type="url"
-                value={linkInput}
-                onChange={(e) => setLinkInput(e.target.value)}
-                placeholder="Paste a song or playlist link..."
-                className="w-full min-h-[42px] pl-9 pr-3 py-2 text-sm bg-black/50 border border-white/15 rounded-sm text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-white/40"
-              />
-            </div>
-            <button
-              type="submit"
-              disabled={resolvingLink}
-              className={`min-h-[42px] px-4 py-2 text-xs font-semibold rounded-sm cursor-pointer whitespace-nowrap shrink-0 ${skin.accentBgClass} disabled:opacity-60`}
-            >
-              {resolvingLink ? 'Loading...' : 'Load'}
-            </button>
-          </form>
-
-          {linkError && <p className="mt-2.5 text-xs text-red-400">{linkError}</p>}
-
-          {resolvedLink && (
-            <div className="mt-4 pt-4 border-t border-white/10 space-y-3">
-              <div className="flex items-center justify-between gap-3">
-                <div className="flex items-center gap-3 min-w-0">
-                  {resolvedLink.artworkUrl && (
-                    <img
-                      src={resolvedLink.artworkUrl}
-                      alt={resolvedLink.title}
-                      referrerPolicy="no-referrer"
-                      className="w-10 h-10 rounded-xs object-cover shrink-0"
-                    />
-                  )}
-                  <div className="min-w-0">
-                    <p className="text-sm font-medium text-white truncate">{resolvedLink.title}</p>
-                    <p className="text-xs text-slate-400 truncate">{resolvedLink.artist}</p>
-                  </div>
-                </div>
-                <a
-                  href={resolvedLink.externalUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1 text-xs text-slate-300 hover:text-white shrink-0"
-                >
-                  <span>Open</span>
-                  <ExternalLink className="w-3.5 h-3.5" />
-                </a>
-              </div>
-
-              {resolvedLink.embedUrl && (
-                <div className="rounded-sm overflow-hidden border border-white/10 bg-black">
-                  <iframe
-                    src={resolvedLink.embedUrl}
-                    title={resolvedLink.title}
-                    className="w-full h-[152px]"
-                    allow="autoplay; clipboard-write; encrypted-media; fullscreen; picture-in-picture"
-                    loading="lazy"
-                  />
-                </div>
-              )}
-            </div>
-          )}
-        </section>
-
-        <section className={`md:col-span-5 border ${skin.chassisBorder} ${skin.panelBg} rounded-lg p-5 flex flex-col justify-between`}>
-          <div>
-            <h3 className="font-display text-base font-bold text-white">Open Music Files</h3>
-            <p className="mt-1 text-xs text-slate-400">
-              Play MP3, WAV, FLAC, or M4A tracks saved on your device — works offline too.
-            </p>
-          </div>
-
-          <label className="mt-4 flex items-center justify-center gap-2.5 min-h-[54px] border border-dashed border-white/20 hover:border-white/40 bg-black/30 rounded-sm px-4 py-3 text-center cursor-pointer transition-colors">
-            <Upload className="w-4 h-4 text-slate-300 shrink-0" />
-            <span className="text-sm font-medium text-slate-200">Choose Audio Files</span>
-            <input
-              type="file"
-              accept="audio/*"
-              multiple
-              className="sr-only"
-              onChange={(e) => {
-                if (e.target.files && e.target.files.length > 0) {
-                  onUploadFiles(e.target.files);
-                  e.target.value = '';
-                }
-              }}
-            />
-          </label>
-        </section>
-      </div>
-
-      {/* 3. Optional Account Sign-In (Quiet & Uncluttered) */}
-      <section className={`border ${skin.chassisBorder} ${skin.panelBg} rounded-lg p-5 space-y-4`}>
+      {/* 1. Spotify Search, Account & Playlists */}
+      <section className={`border ${skin.chassisBorder} ${skin.panelBg} rounded-lg p-5 sm:p-6 space-y-4`}>
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div>
-            <h3 className="font-display text-base font-bold text-white">Connect Accounts</h3>
+            <h1 className="font-display text-xl font-bold text-white">Spotify &amp; Audio Sources</h1>
             <p className="mt-0.5 text-xs text-slate-400">
-              Optionally link Spotify or SoundCloud to sync your currently playing track.
+              Search the Spotify directory, connect your Spotify account for playlists &amp; full-track playback, or capture live audio.
             </p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
             {platformStatus?.spotify.connected ? (
               <button
                 type="button"
-                onClick={() => onDisconnectOAuth('spotify')}
+                onClick={onDisconnectSpotify}
                 className={`min-h-[38px] px-3.5 py-1.5 text-xs font-medium rounded-sm cursor-pointer whitespace-nowrap ${skin.buttonBg} ${skin.buttonText} bevel-btn`}
               >
                 Disconnect Spotify
@@ -549,31 +404,151 @@ export function PlatformHub({
             ) : (
               <button
                 type="button"
-                onClick={() => onConnectOAuth('spotify')}
-                className={`min-h-[38px] px-3.5 py-1.5 text-xs font-medium rounded-sm cursor-pointer whitespace-nowrap ${skin.buttonBg} ${skin.buttonText} bevel-btn`}
+                onClick={onConnectSpotify}
+                className={`min-h-[38px] px-3.5 py-1.5 text-xs font-semibold rounded-sm cursor-pointer whitespace-nowrap ${skin.accentBgClass}`}
               >
                 Connect Spotify
               </button>
             )}
-
-            {platformStatus?.soundcloud.connected ? (
-              <button
-                type="button"
-                onClick={() => onDisconnectOAuth('soundcloud')}
-                className={`min-h-[38px] px-3.5 py-1.5 text-xs font-medium rounded-sm cursor-pointer whitespace-nowrap ${skin.buttonBg} ${skin.buttonText} bevel-btn`}
-              >
-                Disconnect SoundCloud
-              </button>
-            ) : (
-              <button
-                type="button"
-                onClick={() => onConnectOAuth('soundcloud')}
-                className={`min-h-[38px] px-3.5 py-1.5 text-xs font-medium rounded-sm cursor-pointer whitespace-nowrap ${skin.buttonBg} ${skin.buttonText} bevel-btn`}
-              >
-                Connect SoundCloud
-              </button>
-            )}
           </div>
+        </div>
+
+        {platformStatus && !platformStatus.spotify.configured && (
+          <div className="border border-amber-500/30 bg-amber-950/25 rounded-sm p-3.5 space-y-2">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <p className="text-xs font-semibold text-amber-200">
+                Spotify App credentials missing in <code className="text-amber-100">.env</code>
+              </p>
+              <button
+                type="button"
+                onClick={() => {
+                  void navigator.clipboard?.writeText(platformStatus.spotify.callbackUrl);
+                  onNotify(`Copied Redirect URI: ${platformStatus.spotify.callbackUrl}`);
+                }}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium rounded-sm cursor-pointer shrink-0 ${skin.buttonBg} ${skin.buttonText} bevel-btn`}
+              >
+                <Copy className="w-3 h-3" />
+                <span>Copy Redirect URI</span>
+              </button>
+            </div>
+            <p className="text-[11px] text-slate-300 leading-relaxed">
+              Add <code className="text-amber-100">SPOTIFY_CLIENT_ID</code> and{' '}
+              <code className="text-amber-100">SPOTIFY_CLIENT_SECRET</code> to <code className="text-amber-100">.env</code>,
+              add <code className="text-emerald-300">{platformStatus.spotify.callbackUrl}</code> as the Redirect URI in your
+              Spotify Developer Dashboard, then restart the server.
+            </p>
+            <details className="text-[11px] text-slate-400">
+              <summary className="cursor-pointer text-slate-300 hover:text-white select-none">
+                Why 127.0.0.1 instead of localhost?
+              </summary>
+              <p className="mt-1.5 pl-3 border-l border-white/15 leading-relaxed">
+                Spotify OAuth rejects <code className="text-slate-200">localhost</code> redirect URIs and requires explicit
+                loopback <code className="text-slate-200">127.0.0.1</code>. Note: Spotify Web Playback SDK also requires
+                Spotify Premium and DRM prevents raw audio from entering Web Audio FFT — use{' '}
+                <strong className="text-slate-200">Listen to Browser Tab</strong> below for live FFT audio capture, or{' '}
+                <strong className="text-slate-200">Apple Music Previews</strong> for direct in-app playback.
+              </p>
+            </details>
+          </div>
+        )}
+
+        {/* Search Spotify Directory */}
+        <div className="pt-4 border-t border-white/10 space-y-3">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div>
+              <h2 className="text-xs font-semibold text-white">Search Spotify Directory</h2>
+              <p className="text-[11px] text-slate-400">
+                Find any song on Spotify and play or queue it in the visualizer.
+              </p>
+            </div>
+            <search className="w-full sm:w-auto">
+              <form onSubmit={handleSpotifyDirectorySearch} className="flex items-center gap-2 w-full sm:w-auto">
+                <div className="relative flex-1 sm:w-72">
+                  <Search className="w-3.5 h-3.5 text-emerald-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="search"
+                    value={spotifySearchQuery}
+                    onChange={(e) => setSpotifySearchQuery(e.target.value)}
+                    placeholder="Search song or artist on Spotify..."
+                    aria-label="Search Spotify directory"
+                    className="w-full pl-8 pr-3 py-1.5 text-xs bg-black/50 border border-white/15 rounded-sm text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-emerald-400/60"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  disabled={searchingSpotifyDir || !spotifySearchQuery.trim()}
+                  className={`min-h-[32px] px-3 py-1.5 text-xs font-semibold rounded-sm cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-50 ${skin.accentBgClass}`}
+                >
+                  {searchingSpotifyDir ? 'Searching...' : 'Search'}
+                </button>
+              </form>
+            </search>
+          </div>
+
+          {spotifyDirError && (
+            <p className="text-xs text-amber-300 bg-amber-950/30 border border-amber-500/25 px-3 py-1.5 rounded-sm">
+              {spotifyDirError}
+            </p>
+          )}
+
+          {spotifySearchResults.length > 0 && (
+            <div className="divide-y divide-white/8 border border-white/10 rounded-sm bg-black/40 max-h-64 overflow-y-auto retro-scroll">
+              {spotifySearchResults.map((track) => (
+                <div
+                  key={track.id}
+                  className="flex items-center justify-between gap-3 px-3 py-2 hover:bg-white/[0.03]"
+                >
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    {track.artworkUrl ? (
+                      <img
+                        src={track.artworkUrl}
+                        alt=""
+                        width={36}
+                        height={36}
+                        loading="lazy"
+                        referrerPolicy="no-referrer"
+                        className="w-9 h-9 rounded-xs object-cover shrink-0 bg-slate-900"
+                      />
+                    ) : (
+                      <div className="w-9 h-9 rounded-xs bg-slate-800 flex items-center justify-center shrink-0">
+                        <Disc3 className="w-4 h-4 text-slate-500" />
+                      </div>
+                    )}
+                    <div className="min-w-0">
+                      <p className="text-xs font-medium text-slate-100 truncate">{track.title}</p>
+                      <p className="text-[11px] text-slate-400 truncate">
+                        {track.artist}
+                        {track.album ? ` · ${track.album}` : ''}
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onAddTrackToQueue(track);
+                        onPlayTrack(track);
+                      }}
+                      className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold rounded-sm cursor-pointer whitespace-nowrap ${skin.accentBgClass}`}
+                    >
+                      <Play className="w-3 h-3" />
+                      <span>Play</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onAddTrackToQueue(track);
+                        onNotify(`Added "${track.title}" from Spotify to playlist.`);
+                      }}
+                      className={`px-2.5 py-1.5 text-xs font-medium rounded-sm cursor-pointer whitespace-nowrap ${skin.buttonBg} ${skin.buttonText} bevel-btn`}
+                    >
+                      Add
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
 
         {/* Connected Spotify Live Now Playing Strip */}
@@ -584,6 +559,8 @@ export function PlatformHub({
                 <img
                   src={spotifyNowPlaying.track.artworkUrl}
                   alt={spotifyNowPlaying.track.title}
+                  width={44}
+                  height={44}
                   referrerPolicy="no-referrer"
                   className="w-11 h-11 rounded-xs object-cover shrink-0"
                 />
@@ -647,112 +624,19 @@ export function PlatformHub({
           </div>
         )}
 
-        {/* Direct Spotify Directory Search */}
-        <div className="pt-4 border-t border-white/10 space-y-3">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-            <div>
-              <p className="text-xs font-semibold text-white">Search Spotify Directory</p>
-              <p className="text-[11px] text-slate-400">
-                Find any song on Spotify and add or play it straight in the visualizer — no files needed.
-              </p>
-            </div>
-            <form onSubmit={handleSpotifyDirectorySearch} className="flex items-center gap-2 w-full sm:w-auto">
-              <div className="relative flex-1 sm:w-64">
-                <Search className="w-3.5 h-3.5 text-emerald-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                <input
-                  type="text"
-                  value={spotifySearchQuery}
-                  onChange={(e) => setSpotifySearchQuery(e.target.value)}
-                  placeholder="Search song or artist on Spotify..."
-                  className="w-full pl-8 pr-3 py-1.5 text-xs bg-black/50 border border-white/15 rounded-sm text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-emerald-400/60"
-                />
-              </div>
-              <button
-                type="submit"
-                disabled={searchingSpotifyDir || !spotifySearchQuery.trim()}
-                className={`min-h-[32px] px-3 py-1.5 text-xs font-semibold rounded-sm cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-50 ${skin.accentBgClass}`}
-              >
-                {searchingSpotifyDir ? 'Searching...' : 'Search'}
-              </button>
-            </form>
-          </div>
-
-          {spotifyDirError && (
-            <p className="text-xs text-amber-300 bg-amber-950/30 border border-amber-500/25 px-3 py-1.5 rounded-sm">
-              {spotifyDirError}
-            </p>
-          )}
-
-          {spotifySearchResults.length > 0 && (
-            <div className="divide-y divide-white/8 border border-white/10 rounded-sm bg-black/40 max-h-64 overflow-y-auto retro-scroll">
-              {spotifySearchResults.map((track) => (
-                <div
-                  key={track.id}
-                  className="flex items-center justify-between gap-3 px-3 py-2 hover:bg-white/[0.03]"
-                >
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    {track.artworkUrl ? (
-                      <img
-                        src={track.artworkUrl}
-                        alt=""
-                        referrerPolicy="no-referrer"
-                        className="w-9 h-9 rounded-xs object-cover shrink-0 bg-slate-900"
-                      />
-                    ) : (
-                      <div className="w-9 h-9 rounded-xs bg-slate-800 flex items-center justify-center shrink-0">
-                        <Disc3 className="w-4 h-4 text-slate-500" />
-                      </div>
-                    )}
-                    <div className="min-w-0">
-                      <p className="text-xs font-medium text-slate-100 truncate">{track.title}</p>
-                      <p className="text-[11px] text-slate-400 truncate">
-                        {track.artist}
-                        {track.album ? ` · ${track.album}` : ''}
-                      </p>
-                    </div>
-                  </div>
-                  <div className="flex items-center gap-1.5 shrink-0">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        onAddTrackToQueue(track);
-                        onPlayTrack(track);
-                      }}
-                      className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold rounded-sm cursor-pointer whitespace-nowrap ${skin.accentBgClass}`}
-                    >
-                      <Play className="w-3 h-3" />
-                      <span>Play</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        onAddTrackToQueue(track);
-                        onNotify(`Added "${track.title}" from Spotify to playlist.`);
-                      }}
-                      className={`px-2.5 py-1.5 text-xs font-medium rounded-sm cursor-pointer whitespace-nowrap ${skin.buttonBg} ${skin.buttonText} bevel-btn`}
-                    >
-                      Add
-                    </button>
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-
         {/* Connected Spotify User Playlists Importer */}
         {platformStatus?.spotify.connected && (
           <div className="pt-4 border-t border-white/10 space-y-3">
             <div className="flex items-center justify-between gap-2">
               <div>
-                <p className="text-xs font-semibold text-white">
+                <h2 className="text-xs font-semibold text-white">
                   Your Spotify Playlists
                   {spotifyWebPlayerReady && (
                     <span className="ml-2 text-[11px] font-normal text-emerald-400">
                       · Full-track Spotify Web Player ready
                     </span>
                   )}
-                </p>
+                </h2>
                 <p className="text-[11px] text-slate-400">
                   Import any playlist straight into the queue and start playing.
                 </p>
@@ -784,6 +668,9 @@ export function PlatformHub({
                           <img
                             src={pl.artworkUrl}
                             alt=""
+                            width={36}
+                            height={36}
+                            loading="lazy"
                             referrerPolicy="no-referrer"
                             className="w-9 h-9 rounded-xs object-cover shrink-0 bg-slate-900"
                           />
@@ -823,75 +710,196 @@ export function PlatformHub({
             )}
           </div>
         )}
+      </section>
 
-        {/* Collapsible Redirect URI helper (hidden by default so average users stay uncluttered) */}
-        {platformStatus && (
-          <div className="pt-2 border-t border-white/8">
-            <button
-              type="button"
-              onClick={() => setShowDevSetup((prev) => !prev)}
-              className="inline-flex items-center gap-1.5 text-xs text-slate-400 hover:text-slate-200 cursor-pointer"
-            >
-              <span>OAuth Redirect URIs &amp; Setup</span>
-              {showDevSetup ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
-            </button>
+      {/* 2. Listen from Any Browser Tab or Line-In Audio Input */}
+      <section className={`border ${skin.chassisBorder} ${skin.panelBg} rounded-lg p-5 sm:p-6 space-y-4`}>
+        <div className="flex flex-col md:flex-row md:items-center justify-between gap-5">
+          <div className="space-y-1.5">
+            <h2 className="font-display text-base font-bold text-white">
+              Listen from Any Music App
+            </h2>
+            <p className="text-sm text-slate-300 max-w-xl">
+              {inDiscord
+                ? 'Screen/tab capture is restricted inside Discord Activities — use the Music button in the player bar to search, paste links, or open local audio files directly without affecting your Discord mic.'
+                : 'Play music in another browser tab (Spotify Web, YouTube, Apple Music, SoundCloud) and capture real-time FFT audio echo-free without affecting your microphone.'}
+            </p>
+          </div>
 
-            {showDevSetup && (
-              <div className="mt-3 grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs text-slate-400">
-                <div className="space-y-1.5">
-                  <p className="text-slate-200 font-medium">Spotify Redirect URI</p>
-                  <p>
-                    Add this exact URI in Spotify Developer Dashboard &rarr; Settings &rarr; Redirect URIs and click Save
-                    {!platformStatus.spotify.configured ? ' (and set SPOTIFY_CLIENT_ID & SPOTIFY_CLIENT_SECRET)' : ''}:
-                  </p>
-                  <div className="flex items-center gap-2 bg-black/45 border border-white/10 rounded-xs px-2.5 py-1.5">
-                    <code className="font-mono-tabular text-[11px] text-slate-200 truncate flex-1">
-                      {platformStatus.spotify.callbackUrl}
-                    </code>
-                    <button
-                      type="button"
-                      onClick={() => void copyText('spotify-cb', platformStatus.spotify.callbackUrl)}
-                      className="text-slate-300 hover:text-white cursor-pointer shrink-0"
-                      aria-label="Copy Spotify callback URL"
-                    >
-                      {copiedKey === 'spotify-cb' ? (
-                        <Check className="w-3.5 h-3.5 text-emerald-400" />
-                      ) : (
-                        <Copy className="w-3.5 h-3.5" />
-                      )}
-                    </button>
-                  </div>
-                </div>
-
-                <div className="space-y-1.5">
-                  <p className="text-slate-200 font-medium">SoundCloud Redirect URI</p>
-                  <p>
-                    Add this exact URI in SoundCloud App Settings
-                    {!platformStatus.soundcloud.configured ? ' (and set SOUNDCLOUD_CLIENT_ID & SOUNDCLOUD_CLIENT_SECRET)' : ''}:
-                  </p>
-                  <div className="flex items-center gap-2 bg-black/45 border border-white/10 rounded-xs px-2.5 py-1.5">
-                    <code className="font-mono-tabular text-[11px] text-slate-200 truncate flex-1">
-                      {platformStatus.soundcloud.callbackUrl}
-                    </code>
-                    <button
-                      type="button"
-                      onClick={() => void copyText('sc-cb', platformStatus.soundcloud.callbackUrl)}
-                      className="text-slate-300 hover:text-white cursor-pointer shrink-0"
-                      aria-label="Copy SoundCloud callback URL"
-                    >
-                      {copiedKey === 'sc-cb' ? (
-                        <Check className="w-3.5 h-3.5 text-emerald-400" />
-                      ) : (
-                        <Copy className="w-3.5 h-3.5" />
-                      )}
-                    </button>
-                  </div>
-                </div>
-              </div>
+          <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+            {isCapturing ? (
+              <button
+                type="button"
+                onClick={onStopCapture}
+                className="min-h-[44px] px-5 py-2.5 text-sm font-semibold rounded-sm bg-red-600 hover:bg-red-500 text-white cursor-pointer whitespace-nowrap"
+              >
+                Stop Listening
+              </button>
+            ) : (
+              <>
+                {!inDiscord && (
+                  <button
+                    type="button"
+                    onClick={onStartTabCapture}
+                    className={`min-h-[44px] inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold rounded-sm cursor-pointer whitespace-nowrap ${skin.accentBgClass}`}
+                  >
+                    <MonitorSpeaker className="w-4 h-4" aria-hidden="true" />
+                    <span>Listen to Browser Tab</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() =>
+                    onStartMicCapture({
+                      deviceId: selectedInputId || undefined,
+                      protectVoiceMic,
+                    })
+                  }
+                  className={`min-h-[44px] inline-flex items-center gap-2 px-4 py-2.5 text-sm font-medium rounded-sm cursor-pointer whitespace-nowrap ${skin.buttonBg} ${skin.buttonText} bevel-btn`}
+                >
+                  <Mic className="w-4 h-4" aria-hidden="true" />
+                  <span>Use Line-In / Mic</span>
+                </button>
+              </>
             )}
           </div>
-        )}
+        </div>
+
+        <div className="pt-3 border-t border-white/10 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-slate-400">
+          <div className="flex items-center gap-2 min-w-0">
+            <label htmlFor={inputSelectId} className="whitespace-nowrap text-slate-300">
+              Input device:
+            </label>
+            <select
+              id={inputSelectId}
+              value={selectedInputId}
+              onChange={(e) => setSelectedInputId(e.target.value)}
+              className="max-w-xs px-2.5 py-1.5 bg-black/55 border border-white/15 rounded-sm text-slate-200 text-xs"
+            >
+              <option value="">Default input device</option>
+              {audioInputs.map((d) => (
+                <option key={d.deviceId} value={d.deviceId}>
+                  {d.label}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <label htmlFor={protectCheckboxId} className="inline-flex items-center gap-2 cursor-pointer text-slate-300">
+            <input
+              id={protectCheckboxId}
+              type="checkbox"
+              checked={protectVoiceMic}
+              onChange={(e) => setProtectVoiceMic(e.target.checked)}
+              className="rounded-xs accent-sky-400"
+            />
+            <span>Preserve echo cancellation (protects Discord VC mic)</span>
+          </label>
+        </div>
       </section>
+
+      {/* 3. Paste a Song/Playlist Link OR Open Local Music Files */}
+      <div className="grid grid-cols-1 md:grid-cols-12 gap-5">
+        <section className={`md:col-span-7 border ${skin.chassisBorder} ${skin.panelBg} rounded-lg p-5`}>
+          <h2 className="font-display text-base font-bold text-white">Paste a Song or Playlist Link</h2>
+          <p className="mt-1 text-xs text-slate-400">
+            Paste a Spotify playlist/album, Apple Music album, YouTube playlist, or SoundCloud link to queue and play.
+          </p>
+
+          <form onSubmit={handleResolveLink} className="mt-3.5 flex gap-2">
+            <div className="relative flex-1">
+              <Link2 className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="url"
+                value={linkInput}
+                onChange={(e) => setLinkInput(e.target.value)}
+                placeholder="Paste a song or playlist link..."
+                aria-label="Song or playlist URL"
+                className="w-full min-h-[42px] pl-9 pr-3 py-2 text-sm bg-black/50 border border-white/15 rounded-sm text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-white/40"
+              />
+            </div>
+            <button
+              type="submit"
+              disabled={resolvingLink}
+              className={`min-h-[42px] px-4 py-2 text-xs font-semibold rounded-sm cursor-pointer whitespace-nowrap shrink-0 ${skin.accentBgClass} disabled:opacity-60`}
+            >
+              {resolvingLink ? 'Loading...' : 'Load'}
+            </button>
+          </form>
+
+          {linkError && <p className="mt-2.5 text-xs text-red-400">{linkError}</p>}
+
+          {resolvedLink && (
+            <div className="mt-4 pt-4 border-t border-white/10 space-y-3">
+              <div className="flex items-center justify-between gap-3">
+                <div className="flex items-center gap-3 min-w-0">
+                  {resolvedLink.artworkUrl && (
+                    <img
+                      src={resolvedLink.artworkUrl}
+                      alt={resolvedLink.title}
+                      width={40}
+                      height={40}
+                      referrerPolicy="no-referrer"
+                      className="w-10 h-10 rounded-xs object-cover shrink-0"
+                    />
+                  )}
+                  <div className="min-w-0">
+                    <p className="text-sm font-medium text-white truncate">{resolvedLink.title}</p>
+                    <p className="text-xs text-slate-400 truncate">{resolvedLink.artist}</p>
+                  </div>
+                </div>
+                <a
+                  href={resolvedLink.externalUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 text-xs text-slate-300 hover:text-white shrink-0"
+                >
+                  <span>Open</span>
+                  <ExternalLink className="w-3.5 h-3.5" />
+                </a>
+              </div>
+
+              {resolvedLink.embedUrl && (
+                <div className="rounded-sm overflow-hidden border border-white/10 bg-black">
+                  <iframe
+                    src={resolvedLink.embedUrl}
+                    title={resolvedLink.title}
+                    className="w-full h-[152px]"
+                    allow="autoplay; clipboard-write; encrypted-media; fullscreen; picture-in-picture"
+                    loading="lazy"
+                  />
+                </div>
+              )}
+            </div>
+          )}
+        </section>
+
+        <section className={`md:col-span-5 border ${skin.chassisBorder} ${skin.panelBg} rounded-lg p-5 flex flex-col justify-between`}>
+          <div>
+            <h2 className="font-display text-base font-bold text-white">Open Music Files</h2>
+            <p className="mt-1 text-xs text-slate-400">
+              Play MP3, WAV, FLAC, or M4A tracks saved on your device — works offline too.
+            </p>
+          </div>
+
+          <label className="mt-4 flex items-center justify-center gap-2.5 min-h-[54px] border border-dashed border-white/20 hover:border-white/40 bg-black/30 rounded-sm px-4 py-3 text-center cursor-pointer transition-colors">
+            <Upload className="w-4 h-4 text-slate-300 shrink-0" />
+            <span className="text-sm font-medium text-slate-200">Choose Audio Files</span>
+            <input
+              type="file"
+              accept="audio/*"
+              multiple
+              className="sr-only"
+              onChange={(e) => {
+                if (e.target.files && e.target.files.length > 0) {
+                  onUploadFiles(e.target.files);
+                  e.target.value = '';
+                }
+              }}
+            />
+          </label>
+        </section>
+      </div>
     </div>
   );
 }

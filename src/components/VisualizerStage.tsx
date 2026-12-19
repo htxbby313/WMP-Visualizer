@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { ChevronLeft, ChevronRight, Maximize2, Minimize2, Palette, Play } from 'lucide-react';
 import { audioEngine } from '../lib/audioEngine';
 import {
@@ -58,10 +58,11 @@ export function VisualizerStage({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const rendererRef = useRef<RetroVisualizerRenderer | null>(null);
+  const colorPopoverRef = useRef<HTMLDivElement | null>(null);
+  const colorTrayId = useId();
 
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [liveSignal, setLiveSignal] = useState(false);
-  const [showColorTray, setShowColorTray] = useState(false);
 
   const colorSpec = resolveVisualizerColorSpec(colorId, customColorHex, skin.visualizerPalette);
 
@@ -98,7 +99,7 @@ export function VisualizerStage({
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
-    const ctx = canvas.getContext('2d');
+    const ctx = canvas.getContext('2d', { alpha: false });
     if (!ctx) return;
 
     if (!rendererRef.current) {
@@ -109,19 +110,25 @@ export function VisualizerStage({
     let rafId = 0;
     let resizeRafId = 0;
     let frameCount = 0;
+    let logicalW = 320;
+    let logicalH = 260;
 
     const resize = () => {
       const parent = canvas.parentElement;
       if (!parent) return;
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
       const w = Math.max(320, Math.floor(parent.clientWidth));
       const h = Math.max(260, Math.floor(parent.clientHeight));
+      // Cap DPR on large canvases so 2D feedback & composite passes stay locked at display refresh rate
+      const maxDpr = w * h > 700_000 ? 1.25 : 1.5;
+      const dpr = Math.min(window.devicePixelRatio || 1, maxDpr);
       const targetW = Math.floor(w * dpr);
       const targetH = Math.floor(h * dpr);
+      logicalW = w;
+      logicalH = h;
       if (canvas.width !== targetW || canvas.height !== targetH) {
         canvas.width = targetW;
         canvas.height = targetH;
-        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        ctx.setTransform(targetW / w, 0, 0, targetH / h, 0, 0);
       }
     };
 
@@ -137,21 +144,19 @@ export function VisualizerStage({
     if (canvas.parentElement) ro.observe(canvas.parentElement);
     resize();
 
-    const loop = () => {
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      const w = canvas.width / dpr;
-      const h = canvas.height / dpr;
+    const loop = (rafTimestamp: number) => {
       const frame = audioEngine.readFrame();
 
       rendererRef.current?.render(
         ctx,
-        w,
-        h,
+        logicalW,
+        logicalH,
         modeRef.current,
         frame,
         colorSpecRef.current,
         sensRef.current,
         reducedMotion,
+        rafTimestamp,
       );
 
       frameCount += 1;
@@ -262,15 +267,18 @@ export function VisualizerStage({
               {trackTitle} · {trackArtist} · {platformLabel}
             </span>
 
-            {/* In Fullscreen outside Discord mode (where the docked paint-tray drawer sits below), keep colors tucked behind a compact paint-tray button */}
+            {/* In Fullscreen outside Discord mode, use native popover light-dismiss for the color tray */}
             {isFullscreen && !discordScreenMode && (
               <div className="relative">
-                {showColorTray && (
-                  <div
-                    role="group"
-                    aria-label="Visualizer color"
-                    className="absolute right-0 bottom-11 flex items-center gap-2 px-3 py-2 rounded-full bg-black/85 backdrop-blur-md border border-white/15 shadow-2xl"
-                  >
+                <div
+                  ref={colorPopoverRef}
+                  id={colorTrayId}
+                  popover="auto"
+                  role="group"
+                  aria-label="Visualizer color"
+                  className="m-auto mb-16 p-0 bg-transparent border-0 overflow-visible"
+                >
+                  <div className="flex items-center gap-2 px-3 py-2 rounded-full bg-black/90 backdrop-blur-md border border-white/15 shadow-2xl">
                     {VISUALIZER_COLORS.map((c) => {
                       const active = colorId === c.id;
                       return (
@@ -281,7 +289,7 @@ export function VisualizerStage({
                           aria-label={`Set visualizer color to ${c.name}`}
                           onClick={() => {
                             onColorChange(c.id);
-                            setShowColorTray(false);
+                            colorPopoverRef.current?.hidePopover?.();
                           }}
                           className={`w-4 h-4 rounded-full cursor-pointer transition-transform ${
                             active
@@ -314,18 +322,14 @@ export function VisualizerStage({
                       />
                     </label>
                   </div>
-                )}
+                </div>
 
                 <button
                   type="button"
-                  onClick={() => setShowColorTray((prev) => !prev)}
+                  popoverTarget={colorTrayId}
                   aria-label="Visualizer color"
                   title="Visualizer color"
-                  className={`min-h-[36px] min-w-[36px] flex items-center justify-center rounded-full transition-colors cursor-pointer shrink-0 ${
-                    showColorTray
-                      ? `${skin.accentTextClass} bg-white/15`
-                      : 'text-slate-300 hover:text-white hover:bg-white/10'
-                  }`}
+                  className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-full transition-colors cursor-pointer shrink-0 text-slate-300 hover:text-white hover:bg-white/10"
                 >
                   <Palette className="w-4 h-4" />
                 </button>

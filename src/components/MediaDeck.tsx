@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import {
   ListMusic,
+  Music,
   Palette,
   Pause,
   Play,
@@ -29,7 +30,7 @@ interface MediaDeckProps {
   muted: boolean;
   shuffle: boolean;
   repeat: boolean;
-  activeDrawer: 'none' | 'playlist' | 'eq' | 'settings' | 'commands';
+  activeDrawer: 'none' | 'music' | 'playlist' | 'eq' | 'settings' | 'commands';
   onTogglePlay: () => void;
   onStop: () => void;
   onPrev: () => void;
@@ -39,7 +40,7 @@ interface MediaDeckProps {
   onToggleMute: () => void;
   onToggleShuffle: () => void;
   onToggleRepeat: () => void;
-  onToggleDrawer: (drawer: 'playlist' | 'eq' | 'settings' | 'commands') => void;
+  onToggleDrawer: (drawer: 'music' | 'playlist' | 'eq' | 'settings' | 'commands') => void;
 }
 
 export function MediaDeck({
@@ -86,7 +87,7 @@ export function MediaDeck({
       aria-label="Windows Media Player transport bar"
     >
       {/* Classic WMP Recessed Seek Scrubber Groove along top edge */}
-      <div className="relative h-3 bg-black/80 bevel-recessed group flex items-center px-0.5">
+      <div className="relative h-3 bg-black/80 bevel-recessed group flex items-center px-0.5 focus-within:ring-2 focus-within:ring-sky-400">
         <div
           className="h-1.5 rounded-r-full transition-[width] duration-150 shadow-[0_0_8px_rgba(56,189,248,0.55)]"
           style={{
@@ -226,19 +227,36 @@ export function MediaDeck({
             />
           </div>
 
-          <div className="flex items-center gap-1.5 pl-2 border-l border-white/12">
+          <div role="toolbar" aria-label="Player tools" className="flex items-center gap-1.5 pl-2 border-l border-white/12">
+            <button
+              type="button"
+              onClick={() => onToggleDrawer('music')}
+              title="Search songs, paste links, or play local files"
+              aria-label="Play music"
+              aria-pressed={activeDrawer === 'music'}
+              className={`h-9 px-2.5 flex items-center justify-center gap-1 rounded-full text-[11px] font-semibold cursor-pointer ${
+                activeDrawer === 'music'
+                  ? `wmp-btn-active ${skin.accentTextClass}`
+                  : 'wmp-btn text-slate-200 hover:text-white'
+              }`}
+            >
+              <Music className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>Music</span>
+            </button>
+
             <button
               type="button"
               onClick={() => onToggleDrawer('commands')}
               title="Run V!P, V!Next, V!Style commands"
               aria-label="Voice commands bar"
+              aria-pressed={activeDrawer === 'commands'}
               className={`h-9 px-2.5 flex items-center justify-center gap-1 rounded-full text-[11px] font-mono font-bold cursor-pointer ${
                 activeDrawer === 'commands'
                   ? `wmp-btn-active ${skin.accentTextClass}`
                   : 'wmp-btn text-slate-200 hover:text-white'
               }`}
             >
-              <Terminal className="w-3.5 h-3.5" />
+              <Terminal className="w-3.5 h-3.5" aria-hidden="true" />
               <span>V!</span>
             </button>
 
@@ -247,13 +265,14 @@ export function MediaDeck({
               onClick={() => onToggleDrawer('playlist')}
               title="Toggle Queue / Playlist"
               aria-label="Toggle playlist"
+              aria-pressed={activeDrawer === 'playlist'}
               className={`h-9 w-9 flex items-center justify-center rounded-full cursor-pointer ${
                 activeDrawer === 'playlist'
                   ? `wmp-btn-active ${skin.accentTextClass}`
                   : 'wmp-btn text-slate-200 hover:text-white'
               }`}
             >
-              <ListMusic className="w-4 h-4" />
+              <ListMusic className="w-4 h-4" aria-hidden="true" />
             </button>
 
             <button
@@ -261,13 +280,14 @@ export function MediaDeck({
               onClick={() => onToggleDrawer('eq')}
               title="Toggle 10-Band Equalizer"
               aria-label="Toggle equalizer"
+              aria-pressed={activeDrawer === 'eq'}
               className={`h-9 w-9 flex items-center justify-center rounded-full cursor-pointer ${
                 activeDrawer === 'eq'
                   ? `wmp-btn-active ${skin.accentTextClass}`
                   : 'wmp-btn text-slate-200 hover:text-white'
               }`}
             >
-              <Sliders className="w-4 h-4" />
+              <Sliders className="w-4 h-4" aria-hidden="true" />
             </button>
 
             <button
@@ -275,13 +295,14 @@ export function MediaDeck({
               onClick={() => onToggleDrawer('settings')}
               title="Visualizations, Colors & Theme"
               aria-label="Visualizations, colors and theme"
+              aria-pressed={activeDrawer === 'settings'}
               className={`h-9 w-9 flex items-center justify-center rounded-full cursor-pointer ${
                 activeDrawer === 'settings'
                   ? `wmp-btn-active ${skin.accentTextClass}`
                   : 'wmp-btn text-slate-200 hover:text-white'
               }`}
             >
-              <Palette className="w-4 h-4" />
+              <Palette className="w-4 h-4" aria-hidden="true" />
             </button>
 
             <div className="hidden lg:block ml-0.5">

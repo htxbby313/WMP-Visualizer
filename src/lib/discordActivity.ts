@@ -140,6 +140,55 @@ export async function connectDiscordActivity(
       // Optional event subscription
     }
 
+    // Best-effort Discord identity & channel info (only when server OAuth secrets are configured)
+    let user: DiscordActivitySession['user'] = null;
+    let channelName = 'Voice Channel';
+    const clientId = getDiscordClientIdFromHost() || config?.clientId?.trim() || '';
+
+    if (config?.configured && clientId) {
+      try {
+        const { code } = await sdk.commands.authorize({
+          client_id: clientId,
+          response_type: 'code',
+          state: '',
+          prompt: 'none',
+          scope: ['identify', 'guilds', 'rpc.activities.write'],
+        });
+        const tokenResp = await fetch('/api/discord/token', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ code }),
+        });
+        if (tokenResp.ok) {
+          const { access_token } = (await tokenResp.json()) as { access_token?: string };
+          if (access_token) {
+            const auth = await sdk.commands.authenticate({ access_token });
+            user = {
+              id: auth.user.id,
+              username: auth.user.username,
+              displayName: auth.user.global_name || auth.user.username,
+              avatarUrl: auth.user.avatar
+                ? `https://cdn.discordapp.com/avatars/${auth.user.id}/${auth.user.avatar}.png?size=64`
+                : undefined,
+            };
+          }
+        }
+      } catch {
+        // User declined prompt:none or OAuth not authorized yet; fall back cleanly to guest listener
+      }
+    }
+
+    if (sdk.channelId) {
+      try {
+        const channel = await sdk.commands.getChannel({ channel_id: sdk.channelId });
+        if ('name' in channel && typeof channel.name === 'string' && channel.name.trim()) {
+          channelName = channel.name.trim();
+        }
+      } catch {
+        // Optional channel metadata (requires guilds scope)
+      }
+    }
+
     // Best-effort Rich Presence update (type 2 = Listening) matching the user's Discord Presence settings
     void updateDiscordRichPresence('90s-2000s retro visualizer', 'Nostalgia');
 
@@ -154,9 +203,9 @@ export async function connectDiscordActivity(
         inDiscord: true,
         ready: true,
         isPip: false,
-        channelName: 'Voice Channel',
+        channelName,
         roomId,
-        user: null,
+        user,
         error: null,
       },
       cleanup: () => {
@@ -177,6 +226,18 @@ export async function connectDiscordActivity(
       cleanup: () => {},
     };
   }
+}
+
+export async function openDiscordExternalUrl(url: string): Promise<boolean> {
+  if (eagerSdk) {
+    try {
+      const res = await eagerSdk.commands.openExternalLink({ url });
+      return Boolean(res?.opened ?? true);
+    } catch {
+      return false;
+    }
+  }
+  return false;
 }
 
 export async function updateDiscordRichPresence(

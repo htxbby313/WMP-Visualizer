@@ -196,6 +196,36 @@ export class RetroVisualizerRenderer {
   private focalY = 0;
   private symmetrySmooth = 4;
   private symmetryTarget = 4;
+  private lastFrameMs = 0;
+  private smoothFrameRatio = 1;
+  private stepScale = 1;
+  private frameScale = 0.45;
+  private rippleCooldown = 0;
+  private smoothFreq = new Float32Array(256);
+  private smoothTime = new Float32Array(256);
+  private vignetteCache: { key: string; grad: CanvasGradient } | null = null;
+
+  private sampleSmoothedWave(normPos: number): number {
+    const clamped = ((normPos % 1) + 1) % 1;
+    const fIdx = clamped * 255;
+    const i0 = Math.floor(fIdx);
+    const i1 = i0 < 255 ? i0 + 1 : 255;
+    const frac = fIdx - i0;
+    return this.smoothTime[i0] + (this.smoothTime[i1] - this.smoothTime[i0]) * frac;
+  }
+
+  private sampleSmoothedFreq(normPos: number): number {
+    const clamped = Math.max(0, Math.min(1, normPos));
+    const fIdx = clamped * 255;
+    const i0 = Math.floor(fIdx);
+    const i1 = i0 < 255 ? i0 + 1 : 255;
+    const frac = fIdx - i0;
+    return this.smoothFreq[i0] + (this.smoothFreq[i1] - this.smoothFreq[i0]) * frac;
+  }
+
+  private sampleSmoothedFreqBin(bin: number): number {
+    return this.smoothFreq[Math.max(0, Math.min(255, bin))];
+  }
 
   private getHue(offset = 0): number {
     if (this.colorSpec.mode === 'cycle') {
@@ -208,14 +238,14 @@ export class RetroVisualizerRenderer {
 
   constructor() {
     this.feedbackCanvas = document.createElement('canvas');
-    this.feedbackCtx = this.feedbackCanvas.getContext('2d');
+    this.feedbackCtx = this.feedbackCanvas.getContext('2d', { alpha: false });
 
     this.plasmaCanvas = document.createElement('canvas');
-    this.plasmaCanvas.width = 144;
-    this.plasmaCanvas.height = 84;
+    this.plasmaCanvas.width = 112;
+    this.plasmaCanvas.height = 66;
     this.plasmaCtx = this.plasmaCanvas.getContext('2d');
     if (this.plasmaCtx) {
-      this.plasmaImageData = this.plasmaCtx.createImageData(144, 84);
+      this.plasmaImageData = this.plasmaCtx.createImageData(112, 66);
     }
 
     // Precompute 3D sphere projection LUT for Planet Earth (zero trig per pixel per frame)
@@ -396,7 +426,7 @@ export class RetroVisualizerRenderer {
     ctx.save();
     ctx.globalCompositeOperation = 'lighter';
     ctx.lineCap = 'round';
-    const dt = reducedMotion ? 0.35 : 1;
+    const dt = (reducedMotion ? 0.35 : 1) * this.frameScale;
 
     for (let i = this.sparks.length - 1; i >= 0; i--) {
       const sp = this.sparks[i];
@@ -413,8 +443,9 @@ export class RetroVisualizerRenderer {
       }
 
       sp.vy += sp.buoyancy * dt;
-      sp.vx *= sp.drag;
-      sp.vy *= sp.drag;
+      const drag = Math.pow(sp.drag, dt);
+      sp.vx *= drag;
+      sp.vy *= drag;
       sp.x += sp.vx * dt;
       sp.y += sp.vy * dt;
       sp.life += dt;
@@ -446,6 +477,13 @@ export class RetroVisualizerRenderer {
     this.ripples = [];
     this.sparks = [];
     this.sceneAge = 0;
+    this.lastFrameMs = 0;
+    this.smoothFrameRatio = 1;
+    this.stepScale = 1;
+    this.rippleCooldown = 0;
+    this.smoothFreq.fill(0);
+    this.smoothTime.fill(0);
+    this.vignetteCache = null;
   }
 
   public render(
@@ -457,113 +495,115 @@ export class RetroVisualizerRenderer {
     colorSpec: VisualizerColorSpec,
     sensitivity: number,
     reducedMotion: boolean,
+    rafTimeMs?: number,
   ): void {
+    const nowMs = rafTimeMs ?? (typeof performance !== 'undefined' ? performance.now() : Date.now());
+    const rawDtMs = this.lastFrameMs > 0 ? nowMs - this.lastFrameMs : 16.667;
+    this.lastFrameMs = nowMs;
+    // Reset jitter spike after tab background pauses (>120ms), then low-pass filter frame deltas
+    const safeDtMs = rawDtMs > 120 ? 16.667 : rawDtMs;
+    const rawFrameRatio = Math.min(1.6, Math.max(0.2, safeDtMs / 16.667));
+    this.smoothFrameRatio += (rawFrameRatio - this.smoothFrameRatio) * 0.18;
+    // Normalize to 60fps and keep a serene 0.45x pacing multiplier for classic WMP fluid motion
+    const stepScale = this.smoothFrameRatio;
+    const frameScale = stepScale * 0.45;
+    this.stepScale = stepScale;
+    this.frameScale = frameScale;
+    this.rippleCooldown = Math.max(0, this.rippleCooldown - frameScale);
+
+    // Asymmetric fast-attack / silky-decay smoothing mapped logarithmically across 30Hz..11kHz
+    // so drum transients & vocals react accurately without high-frequency bin starvation
+    const freqLen = frame.freqData.length;
+    const hzPerBin = (frame.sampleRate || 44100) / (freqLen * 2);
+    const minBin = Math.max(1, Math.round(30 / hzPerBin));
+    const maxBin = Math.min(freqLen - 1, Math.round(11000 / hzPerBin));
+    const binSpan = Math.max(16, maxBin - minBin);
+    const freqAttack = 1 - Math.pow(1 - 0.62, stepScale);
+    const freqDecay = 1 - Math.pow(1 - 0.22, stepScale);
+    const timeAlpha = 1 - Math.pow(1 - 0.45, stepScale);
+
+    for (let i = 0; i < 256; i++) {
+      const fIdx = Math.min(freqLen - 1, minBin + Math.floor(Math.pow(i / 255, 1.75) * binSpan));
+      const rawF = frame.freqData[fIdx] / 255;
+      const fRate = rawF > this.smoothFreq[i] ? freqAttack : freqDecay;
+      this.smoothFreq[i] += (rawF - this.smoothFreq[i]) * fRate;
+
+      const tVal = sampleSmoothWave(frame.timeData, i / 255);
+      this.smoothTime[i] += (tVal - this.smoothTime[i]) * timeAlpha;
+    }
+
     const sens = Math.max(0.4, Math.min(2.2, sensitivity));
     this.colorSpec = colorSpec;
     const palette = colorSpec.palette;
 
-    const rawBass = Math.min(1.5, frame.bass * sens);
-    const rawMid = Math.min(1.5, frame.mid * sens);
-    const rawTreble = Math.min(1.5, frame.treble * sens);
-    const rawBeat = Math.min(1.5, frame.beat * sens);
+    const rawBass = Math.min(1.4, frame.bass * sens);
+    const rawMid = Math.min(1.4, frame.mid * sens);
+    const rawTreble = Math.min(1.4, frame.treble * sens);
+    const rawBeat = Math.min(1.4, frame.beat * sens);
 
-    // Fast-attack / smooth-release envelopes so drums PUNCH instead of getting blurred out
-    this.smoothBass =
-      rawBass > this.smoothBass
-        ? this.smoothBass * 0.45 + rawBass * 0.55
-        : this.smoothBass * 0.87 + rawBass * 0.13;
-    this.smoothMid =
-      rawMid > this.smoothMid
-        ? this.smoothMid * 0.52 + rawMid * 0.48
-        : this.smoothMid * 0.88 + rawMid * 0.12;
-    this.smoothTreble =
-      rawTreble > this.smoothTreble
-        ? this.smoothTreble * 0.48 + rawTreble * 0.52
-        : this.smoothTreble * 0.86 + rawTreble * 0.14;
-    this.smoothBeat =
-      rawBeat > this.smoothBeat
-        ? this.smoothBeat * 0.35 + rawBeat * 0.65
-        : this.smoothBeat * 0.84 + rawBeat * 0.16;
+    // Fast beat attack + smooth exponential decay across any display refresh rate
+    const envRate = (baseAlpha: number) => 1 - Math.pow(1 - baseAlpha, stepScale);
+    this.smoothBass += (rawBass - this.smoothBass) * envRate(rawBass > this.smoothBass ? 0.68 : 0.14);
+    this.smoothMid += (rawMid - this.smoothMid) * envRate(rawMid > this.smoothMid ? 0.64 : 0.13);
+    this.smoothTreble += (rawTreble - this.smoothTreble) * envRate(rawTreble > this.smoothTreble ? 0.66 : 0.14);
+    this.smoothBeat += (rawBeat - this.smoothBeat) * envRate(rawBeat > this.smoothBeat ? 0.74 : 0.15);
 
-    // Detect sharp kick & snare transients for camera kicks, spin flips & spark bursts
+    // Crisp beat & snare punches synced tightly to kick and snare transients
     const beatJump = rawBeat - this.prevRawBeat;
     const midJump = rawMid - this.prevRawMid;
     this.prevRawBeat = rawBeat;
     this.prevRawMid = rawMid;
 
-    if (beatJump > 0.18 && rawBeat > 0.42) {
-      this.beatPunch = Math.min(1.3, Math.max(this.beatPunch, rawBeat * 1.1));
-      this.zoomKick = Math.min(1.0, this.zoomKick + 0.55);
+    if (beatJump > 0.08 || (rawBeat > 0.48 && beatJump > 0.025)) {
+      this.beatPunch = Math.min(1.0, Math.max(this.beatPunch, rawBeat * 0.92));
+      this.zoomKick = Math.min(0.48, this.zoomKick + 0.14);
     } else {
-      this.beatPunch *= 0.84;
-      this.zoomKick *= 0.82;
+      const decay = Math.pow(0.89, stepScale);
+      this.beatPunch *= decay;
+      this.zoomKick *= decay;
     }
 
-    if (midJump > 0.1 && rawMid > 0.3) {
-      this.snarePunch = Math.min(1.2, Math.max(this.snarePunch, rawMid * 0.95 + midJump * 1.6));
+    if (midJump > 0.06 || (rawMid > 0.42 && midJump > 0.025)) {
+      this.snarePunch = Math.min(0.92, Math.max(this.snarePunch, rawMid * 0.78 + midJump * 1.1));
     } else {
-      this.snarePunch *= 0.85;
+      this.snarePunch *= Math.pow(0.9, stepScale);
     }
 
-    // Evolving Choreography Clock: transitions smoothly through 4 distinct movement stages
-    this.sceneAge += 1;
-    this.spinFlipCooldown = Math.max(0, this.spinFlipCooldown - 1);
-    const heavyDrop = this.beatPunch > 0.78 && this.spinFlipCooldown === 0;
-    if (!reducedMotion && heavyDrop && this.sceneAge > 160) {
-      this.spinDirTarget *= -1;
-      this.spinFlipCooldown = 140;
-      if (this.colorSpec.mode === 'cycle') {
-        this.hueClock = (this.hueClock + 42) % 360;
-      }
-    }
-
-    const shouldAdvanceStage =
-      !reducedMotion && (this.sceneAge > 480 || (this.sceneAge > 260 && this.beatPunch > 0.85));
-    if (shouldAdvanceStage) {
+    // Gradual continuous evolution (no sudden spin reversals, hue jumps, or symmetry snaps)
+    this.sceneAge += frameScale;
+    if (!reducedMotion && this.sceneAge > 600) {
       this.sceneStage = (this.sceneStage + 1) % 4;
       this.sceneAge = 0;
-      const foldsChoices = [3, 5, 4, 6, 8];
-      this.symmetryTarget = foldsChoices[(this.sceneStage + Math.floor(this.flowTime)) % foldsChoices.length];
-      if (this.colorSpec.mode === 'cycle') {
-        this.hueClock = (this.hueClock + 58) % 360;
-      }
     }
 
-    // Smooth crossfade weights for each of the 4 choreography stages
     for (let s = 0; s < 4; s++) {
       const target = s === this.sceneStage ? 1 : 0;
-      this.morphWeights[s] += (target - this.morphWeights[s]) * 0.022;
+      this.morphWeights[s] += (target - this.morphWeights[s]) * 0.012 * frameScale;
     }
-    this.symmetrySmooth += (this.symmetryTarget - this.symmetrySmooth) * 0.025;
-    this.spinDir += (this.spinDirTarget - this.spinDir) * 0.045;
+    this.symmetrySmooth += (this.symmetryTarget - this.symmetrySmooth) * 0.015 * frameScale;
+    this.spinDir += (this.spinDirTarget - this.spinDir) * 0.025 * frameScale;
 
-    // Wandering Lissajous focal point (moves smoothly across canvas during wandering scenes, centers on drop scenes)
-    const wanderGain = reducedMotion
-      ? 0.06
-      : 0.12 + this.morphWeights[1] * 0.42 + this.morphWeights[3] * 0.28 + this.smoothMid * 0.1;
-    const targetFocalX =
-      Math.sin(this.flowTime * 0.62) * Math.cos(this.flowTime * 0.27) * wanderGain;
-    const targetFocalY =
-      Math.sin(this.flowTime * 0.48 + 1.1) * Math.cos(this.flowTime * 0.34) * wanderGain * 0.82;
-    this.focalX += (targetFocalX - this.focalX) * 0.055;
-    this.focalY += (targetFocalY - this.focalY) * 0.055;
+    // Keep the visualizer focal point centered on the stage
+    this.focalX = 0;
+    this.focalY = 0;
 
-    // Expressive non-linear swirl momentum & flow clock
+    // Calm, steady swirl momentum & flow clock
     const targetSwirl = reducedMotion
-      ? 0.0025
+      ? 0.0015
       : this.spinDir *
-        (0.009 +
-          Math.sin(this.flowTime * 0.55) * 0.011 +
-          this.smoothBass * 0.026 +
-          this.beatPunch * 0.022);
-    this.swirlVelocity = this.swirlVelocity * 0.88 + targetSwirl * 0.12;
-    this.swirlAngle += this.swirlVelocity;
-    this.flowTime += reducedMotion
-      ? 0.004
-      : 0.014 + this.smoothBass * 0.024 + this.smoothMid * 0.012 + this.beatPunch * 0.014;
-    this.scenePhase += reducedMotion ? 0.003 : 0.01 + this.smoothMid * 0.014;
+        (0.004 +
+          Math.sin(this.flowTime * 0.4) * 0.004 +
+          this.smoothBass * 0.01 +
+          this.beatPunch * 0.008);
+    const swirlAlpha = 1 - Math.pow(0.92, stepScale);
+    this.swirlVelocity += (targetSwirl - this.swirlVelocity) * swirlAlpha;
+    this.swirlAngle += this.swirlVelocity * frameScale;
+    this.flowTime += (reducedMotion
+      ? 0.002
+      : 0.007 + this.smoothBass * 0.011 + this.smoothMid * 0.005 + this.beatPunch * 0.006) * frameScale;
+    this.scenePhase += (reducedMotion ? 0.0015 : 0.005 + this.smoothMid * 0.006) * frameScale;
     this.hueClock =
-      (this.hueClock + (reducedMotion ? 0.04 : 0.22 + this.smoothMid * 0.58 + this.beatPunch * 0.65)) % 360;
+      (this.hueClock + (reducedMotion ? 0.02 : 0.09 + this.smoothMid * 0.22 + this.beatPunch * 0.2) * frameScale) % 360;
 
     switch (mode) {
       case 'alchemy':
@@ -645,25 +685,31 @@ export class RetroVisualizerRenderer {
     originX = w * 0.5,
     originY = h * 0.5,
   ): void {
-    if (this.feedbackCanvas.width !== w || this.feedbackCanvas.height !== h) {
-      this.feedbackCanvas.width = w;
-      this.feedbackCanvas.height = h;
+    const srcW = ctx.canvas.width;
+    const srcH = ctx.canvas.height;
+    if (this.feedbackCanvas.width !== srcW || this.feedbackCanvas.height !== srcH) {
+      this.feedbackCanvas.width = srcW;
+      this.feedbackCanvas.height = srcH;
     }
     const fb = this.feedbackCtx;
-    if (fb) {
-      fb.clearRect(0, 0, w, h);
-      fb.drawImage(ctx.canvas, 0, 0, w, h);
+    if (fb && !reducedMotion) {
+      // Exact 1:1 pixel copy at backing resolution (avoids 2x->1x->2x resampling blur)
+      fb.drawImage(ctx.canvas, 0, 0);
     }
 
     ctx.save();
     ctx.fillStyle = '#000000';
     ctx.fillRect(0, 0, w, h);
     if (fb && !reducedMotion) {
-      ctx.globalAlpha = alpha;
+      // Scale feedback persistence, zoom, drift, and rotation continuously across refresh rates
+      const step = this.stepScale;
+      const effZoom = Math.pow(Math.max(0.9, zoom), step);
+      const effAlpha = Math.pow(Math.min(0.99, Math.max(0.1, alpha)), step);
+      ctx.globalAlpha = effAlpha;
       ctx.imageSmoothingEnabled = true;
-      ctx.translate(originX + driftX, originY + driftY);
-      ctx.rotate(rot);
-      ctx.scale(zoom, zoom);
+      ctx.translate(originX + driftX * step, originY + driftY * step);
+      ctx.rotate(rot * step);
+      ctx.scale(effZoom, effZoom);
       ctx.drawImage(this.feedbackCanvas, -originX, -originY, w, h);
     }
     ctx.restore();
@@ -698,19 +744,18 @@ export class RetroVisualizerRenderer {
     const sweep = this.morphWeights[1];
     const baseZoom =
       implode > 0.45
-        ? 0.986 - this.smoothBass * 0.016 - this.zoomKick * 0.012
-        : 1.016 + this.smoothBass * 0.032 + this.zoomKick * 0.024;
+        ? 0.992 - this.smoothBass * 0.01 - this.zoomKick * 0.008
+        : 1.01 + this.smoothBass * 0.018 + this.zoomKick * 0.012;
     const rot =
-      this.spinDir * (0.011 + this.smoothMid * 0.018 + this.beatPunch * 0.016) * (0.4 + 0.6 * Math.sin(this.flowTime * 0.45)) +
-      (implode * 0.022 - sweep * 0.008) * this.spinDir;
-    const driftX = Math.sin(this.flowTime * 0.85) * (2.2 + sweep * 4.5);
-    const driftY = Math.cos(this.flowTime * 0.68) * (2.2 + sweep * 3.8);
+      this.spinDir * (0.006 + this.smoothMid * 0.009 + this.beatPunch * 0.007) * (0.5 + 0.5 * Math.sin(this.flowTime * 0.35));
+    const driftX = Math.sin(this.flowTime * 0.45) * (1.0 + sweep * 1.8);
+    const driftY = Math.cos(this.flowTime * 0.38) * (1.0 + sweep * 1.6);
 
-    this.applyLiquidFeedback(ctx, w, h, baseZoom, rot, driftX, driftY, 0.925, reducedMotion, ox, oy);
+    this.applyLiquidFeedback(ctx, w, h, baseZoom, rot, driftX, driftY, 0.92, reducedMotion, ox, oy);
 
-    // Beat-triggered luminous silk sparks
-    if (!reducedMotion && this.beatPunch > 0.72) {
-      this.spawnSparkBurst(ox, oy, 7, this.getHue(28), minDim * 0.014, 'orbital');
+    // Beat-triggered luminous silk sparks (subtle)
+    if (!reducedMotion && this.beatPunch > 0.86) {
+      this.spawnSparkBurst(ox, oy, 3, this.getHue(28), minDim * 0.01, 'orbital');
     }
 
     ctx.save();
@@ -737,8 +782,8 @@ export class RetroVisualizerRenderer {
         const samples = 26;
         for (let i = 0; i <= samples; i++) {
           const t = i / samples;
-          const wave = sampleSmoothWave(frame.timeData, (t * 0.65 + p * 0.07) % 0.96) * sens;
-          const freq = (frame.freqData[Math.floor(t * 78) + 2] / 255) * sens;
+          const wave = this.sampleSmoothedWave((t * 0.65 + p * 0.07) % 0.96) * sens;
+          const freq = this.sampleSmoothedFreqBin(Math.floor(t * 78) + 2) * sens;
 
           // Stage-driven curl morphing: gentle S-tendril -> tight whipping spiral -> geometric rose
           const curlFreq = 3.2 + this.morphWeights[2] * 4.5 + this.morphWeights[3] * 2.8;
@@ -861,7 +906,8 @@ export class RetroVisualizerRenderer {
     ctx.globalCompositeOperation = 'lighter';
     ctx.lineCap = 'round';
 
-    const speedMult = reducedMotion ? 0.25 : 1.05 + this.smoothBass * 2.4 + this.beatPunch * 1.9;
+    const step = this.stepScale;
+    const speedMult = (reducedMotion ? 0.25 : 1.05 + this.smoothBass * 2.4 + this.beatPunch * 1.9) * step;
     const twinMode = this.morphWeights[1] + this.morphWeights[3];
     const ax1 = Math.cos(this.flowTime * 0.95) * 0.26 * twinMode;
     const ay1 = Math.sin(this.flowTime * 1.15) * 0.22 * twinMode;
@@ -893,15 +939,25 @@ export class RetroVisualizerRenderer {
 
       p.x += vx;
       p.y += vy;
-      p.life += 1;
+      p.life += step;
 
-      if (Math.hypot(p.x, p.y) > 0.9 || (pullIn && r < 0.025) || p.life > p.maxLife) {
-        this.vortexParticles[i] = this.spawnFlowParticle(pullIn);
+      if (p.x * p.x + p.y * p.y > 0.81 || (pullIn && r < 0.025) || p.life > p.maxLife) {
+        const ang = Math.random() * Math.PI * 2;
+        const rad = pullIn ? 0.04 + Math.random() * 0.58 : 0.02 + Math.random() * 0.16;
+        const nx = Math.cos(ang) * rad;
+        const ny = Math.sin(ang) * rad;
+        p.x = nx;
+        p.y = ny;
+        p.px = nx;
+        p.py = ny;
+        p.ppx = nx;
+        p.ppy = ny;
+        p.life = pullIn ? Math.random() * 100 : 0;
         continue;
       }
 
       const bin = (i * 2 + 2) % 160;
-      const energy = (frame.freqData[bin] / 255) * sens;
+      const energy = this.sampleSmoothedFreqBin(bin) * sens;
       const lifeEnv = Math.sin((p.life / p.maxLife) * Math.PI);
       const hue = this.getHue(p.hueOffset + r * 165 + (useSecond ? 70 : 0));
 
@@ -928,7 +984,7 @@ export class RetroVisualizerRenderer {
     for (let i = 0; i < steps; i++) {
       const frac = i / steps;
       const ang = frac * Math.PI * 2 - this.swirlAngle * 1.6;
-      const wave = sampleSmoothWave(frame.timeData, frac) * sens;
+      const wave = this.sampleSmoothedWave(frac) * sens;
       const wobble = Math.sin(ang * lobes + this.flowTime * 2.6) * (10 + this.smoothMid * 28);
       const rad = ringR + wobble + wave * minDim * 0.13;
       ringPts.push({ x: ox + Math.cos(ang) * rad, y: oy + Math.sin(ang) * rad });
@@ -967,9 +1023,8 @@ export class RetroVisualizerRenderer {
     const cx = w * 0.5;
     const cy = h * 0.5;
     const fov = Math.min(w, h) * (0.56 + this.zoomKick * 0.08);
-    const speed = reducedMotion
-      ? 0.003
-      : 0.011 + this.smoothBass * 0.034 + this.beatPunch * 0.026;
+    const speed =
+      (reducedMotion ? 0.003 : 0.011 + this.smoothBass * 0.034 + this.beatPunch * 0.026) * this.stepScale;
 
     // Dramatic banking rollercoaster tunnel path
     const bankAmpX = w * (0.24 + this.morphWeights[1] * 0.14 + this.smoothMid * 0.08);
@@ -995,7 +1050,7 @@ export class RetroVisualizerRenderer {
       const ry = cy + swayY;
 
       const bin = Math.min(180, Math.floor((1 - depth) * 110) + 4);
-      const bump = (frame.freqData[bin] / 255) * sens;
+      const bump = this.sampleSmoothedFreqBin(bin) * sens;
       const hue = this.getHue(depth * 195 + this.sceneStage * 30);
       const alpha = Math.min(0.88, (1 - depth) * (0.85 + this.beatPunch * 0.25));
 
@@ -1003,7 +1058,7 @@ export class RetroVisualizerRenderer {
       for (let s = 0; s < ringPoints; s++) {
         const frac = s / ringPoints;
         const ang = frac * Math.PI * 2 + this.swirlAngle * 0.65 + depth * (1.8 * this.spinDir);
-        const wave = sampleSmoothWave(frame.timeData, (frac * 0.75 + depth * 0.2) % 0.95) * sens;
+        const wave = this.sampleSmoothedWave((frac * 0.75 + depth * 0.2) % 0.95) * sens;
         const organicWave =
           Math.sin(ang * lobeCount + this.flowTime * 1.9 + depth * 4.5) * radius * (0.09 + bump * 0.16) +
           Math.cos(ang * (lobeCount + 2) - this.flowTime * 1.35) * radius * 0.055 +
@@ -1165,7 +1220,7 @@ export class RetroVisualizerRenderer {
       const pts: Point2D[] = [];
       for (let i = 0; i <= steps; i++) {
         const frac = i / steps;
-        const sample = sampleSmoothWave(frame.timeData, (frac * 0.72 + layer * 0.14) % 0.96) * sens;
+        const sample = this.sampleSmoothedWave((frac * 0.72 + layer * 0.14) % 0.96) * sens;
         const env = Math.sin(frac * Math.PI);
 
         const linX = frac * w;
@@ -1245,8 +1300,8 @@ export class RetroVisualizerRenderer {
       const segs = 20;
       for (let i = 0; i <= segs; i++) {
         const t = i / segs;
-        const freq = (frame.freqData[Math.floor(t * 90) + 3] / 255) * sens;
-        const wave = sampleSmoothWave(frame.timeData, t * 0.65) * sens;
+        const freq = this.sampleSmoothedFreqBin(Math.floor(t * 90) + 3) * sens;
+        const wave = this.sampleSmoothedWave(t * 0.65) * sens;
         const twistFreq = 2.0 + this.morphWeights[1] * 2.2 + this.morphWeights[3] * 1.6;
         const bend =
           Math.sin(t * Math.PI * twistFreq - this.flowTime * 1.75) * (20 + this.smoothMid * 56) +
@@ -1340,8 +1395,8 @@ export class RetroVisualizerRenderer {
         const frac = i / steps;
         const theta = frac * Math.PI * 2;
         const bin = Math.floor(frac * 84) + l * 9;
-        const mag = (frame.freqData[bin % frame.freqData.length] / 255) * sens;
-        const wave = sampleSmoothWave(frame.timeData, (frac + l * 0.11) % 0.96) * sens;
+        const mag = this.sampleSmoothedFreqBin(bin % 256) * sens;
+        const wave = this.sampleSmoothedWave((frac + l * 0.11) % 0.96) * sens;
         const harmonic = Math.max(2, Math.round(this.symmetrySmooth)) + (l % 3);
         const organic =
           Math.sin(theta * harmonic + this.flowTime * 1.65) * (14 + this.smoothMid * 38) +
@@ -1403,7 +1458,7 @@ export class RetroVisualizerRenderer {
     const waveCenterY = h * 0.23;
     for (let i = 0; i <= waveSteps; i++) {
       const frac = i / waveSteps;
-      const sample = sampleSmoothWave(frame.timeData, frac * 0.85) * sens;
+      const sample = this.sampleSmoothedWave(frac * 0.85) * sens;
       const env = Math.sin(frac * Math.PI);
       wavePts.push({
         x: frac * w,
@@ -1549,8 +1604,8 @@ export class RetroVisualizerRenderer {
 
       for (let i = 0; i <= steps; i++) {
         const frac = i / steps;
-        const sample1 = sampleSmoothWave(frame.timeData, (frac * 0.65 + phaseOffset) % 0.96);
-        const sample2 = sampleSmoothWave(frame.timeData, (frac * 0.65 + phaseOffset + 0.25) % 0.96);
+        const sample1 = this.sampleSmoothedWave((frac * 0.65 + phaseOffset) % 0.96);
+        const sample2 = this.sampleSmoothedWave((frac * 0.65 + phaseOffset + 0.25) % 0.96);
         const taper = Math.sin(frac * Math.PI);
 
         // 1. Classic horizontal scope
@@ -1625,46 +1680,20 @@ export class RetroVisualizerRenderer {
         ? (216 + Math.sin(this.flowTime * 0.32) * 26 + 360) % 360
         : this.colorSpec.baseHue;
 
-    if (this.feedbackCanvas.width !== w || this.feedbackCanvas.height !== h) {
-      this.feedbackCanvas.width = w;
-      this.feedbackCanvas.height = h;
-    }
-    const fb = this.feedbackCtx;
-    if (fb) {
-      fb.clearRect(0, 0, w, h);
-      fb.drawImage(ctx.canvas, 0, 0, w, h);
-    }
-
-    ctx.fillStyle = '#000000';
-    ctx.fillRect(0, 0, w, h);
-
-    if (fb && !reducedMotion) {
-      ctx.save();
-      ctx.globalAlpha = 0.885;
-      ctx.imageSmoothingEnabled = true;
-      const zoomX = 1.018 + this.smoothBass * 0.028 + this.zoomKick * 0.015;
-      const zoomY = 1.022 + this.smoothMid * 0.03 + this.zoomKick * 0.012;
-      const driftX = Math.sin(this.flowTime * 0.8) * 1.8;
-      const driftY = Math.cos(this.flowTime * 0.92) * 1.6;
-      const microRot = Math.sin(this.flowTime * 0.35) * 0.005 * this.spinDir;
-      ctx.translate(orbX + driftX, orbY + driftY);
-      ctx.rotate(microRot);
-      ctx.scale(zoomX, zoomY);
-      ctx.drawImage(this.feedbackCanvas, -orbX, -orbY, w, h);
-      ctx.restore();
-    }
+    const zoom = 1.009 + this.smoothBass * 0.014 + this.zoomKick * 0.008;
+    this.applyLiquidFeedback(ctx, w, h, zoom, 0, 0, 0, 0.87, reducedMotion, orbX, orbY);
 
     // Drifting bioluminescent underwater caustics orbs (authentic WMP Ambience glow)
     ctx.save();
     ctx.globalCompositeOperation = 'lighter';
     for (let i = 0; i < 6; i++) {
       const o = this.orbs[i];
-      const ox = cx + Math.sin(this.flowTime * o.freqX * 1.4 + o.phaseX) * w * 0.34;
-      const oy = cy + Math.cos(this.flowTime * o.freqY * 1.4 + o.phaseY) * h * 0.28;
-      const r = minDim * (0.08 + (i % 3) * 0.045) * (0.85 + this.smoothMid * 0.45);
+      const ox = cx + Math.sin(this.flowTime * o.freqX * 0.85 + o.phaseX) * w * 0.3;
+      const oy = cy + Math.cos(this.flowTime * o.freqY * 0.85 + o.phaseY) * h * 0.24;
+      const r = minDim * (0.08 + (i % 3) * 0.045) * (0.85 + this.smoothMid * 0.32);
       const og = ctx.createRadialGradient(ox, oy, 0, ox, oy, r);
       const oh = (baseHue + o.hueOffset * 0.35 + 360) % 360;
-      og.addColorStop(0, `hsla(${oh}, 95%, 54%, ${0.09 + this.smoothBass * 0.08})`);
+      og.addColorStop(0, `hsla(${oh}, 95%, 54%, ${0.08 + this.smoothBass * 0.06})`);
       og.addColorStop(1, 'rgba(0, 0, 0, 0)');
       ctx.fillStyle = og;
       ctx.beginPath();
@@ -1673,74 +1702,69 @@ export class RetroVisualizerRenderer {
     }
     ctx.restore();
 
-    // Multi-point raindrop ripples: center drop on bass kicks + off-center colliding splashes on snares
-    if (!reducedMotion && (this.beatPunch > 0.55 || this.snarePunch > 0.58 || this.ripples.length < 2) && this.ripples.length < 11) {
-      const offCenter = this.snarePunch > this.beatPunch;
-      const rxOff = offCenter ? (Math.random() - 0.5) * w * 0.56 : (orbX - cx) + (Math.random() - 0.5) * minDim * 0.08;
-      const ryOff = offCenter ? (Math.random() - 0.5) * h * 0.44 : (orbY - cy) + (Math.random() - 0.5) * minDim * 0.08;
+    // Smooth concentric water ripples on beat kicks (rate-limited so rings never stack chaotically)
+    if (!reducedMotion && this.rippleCooldown === 0 && (this.beatPunch > 0.52 || this.ripples.length === 0) && this.ripples.length < 5) {
+      this.rippleCooldown = 26;
       this.ripples.push({
-        r: minDim * (offCenter ? 0.035 : 0.11),
-        alpha: offCenter ? 0.85 : 0.78,
-        hue: (baseHue + (offCenter ? -16 : 6) + 360) % 360,
-        cxOff: rxOff,
-        cyOff: ryOff,
-        wobbleSeed: Math.random() * Math.PI * 2,
+        r: minDim * 0.14,
+        alpha: 0.72,
+        hue: (baseHue + 4 + 360) % 360,
+        cxOff: 0,
+        cyOff: 0,
+        wobbleSeed: this.flowTime * 0.7,
       });
-      if (this.beatPunch > 0.78) {
-        this.spawnSparkBurst(cx + rxOff, cy + ryOff, 6, (baseHue - 14 + 360) % 360, minDim * 0.011, 'radial');
-      }
     }
 
-    // 1. Expanding colliding dark-refractive water splash rings
+    // 1. Expanding concentric water splash rings
     ctx.save();
     for (let i = this.ripples.length - 1; i >= 0; i--) {
       const rp = this.ripples[i];
-      rp.r += 2.2 + this.smoothBass * 5.4 + this.beatPunch * 2.8;
-      rp.alpha *= 0.964;
-      if (rp.alpha < 0.02 || rp.r > maxDim * 0.62) {
+      rp.r += (1.15 + this.smoothBass * 2.4 + this.beatPunch * 1.1) * this.frameScale;
+      rp.alpha *= Math.pow(0.974, this.frameScale);
+      if (rp.alpha < 0.025 || rp.r > maxDim * 0.58) {
         this.ripples.splice(i, 1);
         continue;
       }
 
-      const segs = 36;
+      const segs = 40;
       const pts: Point2D[] = [];
       for (let s = 0; s < segs; s++) {
         const ang = (s / segs) * Math.PI * 2;
-        const bin = frame.freqData[(s * 3 + 6) % 120] / 255;
+        const bin = this.smoothFreq[(s * 2 + 4) % 96];
         const lobe =
-          Math.sin(ang * 9 + rp.wobbleSeed + this.flowTime * 1.5) * (rp.r * 0.085) +
-          Math.cos(ang * 5 - this.flowTime * 1.1) * (rp.r * 0.055) +
-          bin * minDim * 0.038 * sens;
+          Math.sin(ang * 4 + rp.wobbleSeed + this.flowTime * 0.7) * (rp.r * 0.045) +
+          Math.cos(ang * 3 - this.flowTime * 0.5) * (rp.r * 0.03) +
+          bin * minDim * 0.018 * sens;
         pts.push({
-          x: cx + rp.cxOff + Math.cos(ang) * (rp.r + lobe),
-          y: cy + rp.cyOff + Math.sin(ang) * (rp.r + lobe),
+          x: cx + Math.cos(ang) * (rp.r + lobe),
+          y: cy + Math.sin(ang) * (rp.r + lobe),
         });
       }
 
       traceSmoothSpline(ctx, pts, true);
-      ctx.strokeStyle = `hsla(${(rp.hue + 10) % 360}, 95%, 8%, ${rp.alpha * 0.85})`;
-      ctx.lineWidth = Math.max(5, minDim * 0.024);
+      ctx.strokeStyle = `hsla(${(rp.hue + 10) % 360}, 95%, 8%, ${rp.alpha * 0.8})`;
+      ctx.lineWidth = Math.max(4, minDim * 0.02);
       ctx.stroke();
 
       traceSmoothSpline(ctx, pts, true);
-      ctx.strokeStyle = `hsla(${(rp.hue - 10 + 360) % 360}, 98%, 68%, ${rp.alpha * 0.62})`;
-      ctx.lineWidth = 2.0;
+      ctx.strokeStyle = `hsla(${(rp.hue - 10 + 360) % 360}, 98%, 68%, ${rp.alpha * 0.56})`;
+      ctx.lineWidth = 1.8;
       ctx.stroke();
     }
 
-    // 2. Scalloped liquid splash crown orbiting the wandering water orb
-    const orbR = minDim * (0.15 + this.smoothBass * 0.075 + this.beatPunch * 0.04);
+    // 2. Smooth liquid splash crown orbiting the centered water orb
+    const orbR = minDim * (0.15 + this.smoothBass * 0.055 + this.beatPunch * 0.026);
     const crownSegs = 48;
     const crownPts: Point2D[] = [];
     for (let i = 0; i < crownSegs; i++) {
-      const ang = (i / crownSegs) * Math.PI * 2 + this.swirlAngle * 0.28;
-      const freq = (frame.freqData[(i * 2 + 4) % 100] / 255) * sens;
-      const wave = sampleSmoothWave(frame.timeData, i / crownSegs);
+      const ang = (i / crownSegs) * Math.PI * 2 + this.swirlAngle * 0.18;
+      const freq = this.smoothFreq[(i * 2 + 4) % 96] * sens;
+      const wave = this.sampleSmoothedWave(i / crownSegs);
       const scallop =
-        Math.sin(ang * 10 + this.flowTime * 1.8) * minDim * 0.024 +
-        Math.cos(ang * 6 - this.flowTime * 1.15) * minDim * 0.018 +
-        freq * minDim * 0.058 +
-        wave * minDim * 0.03;
+        Math.sin(ang * 5 + this.flowTime * 0.85) * minDim * 0.016 +
+        Math.cos(ang * 3 - this.flowTime * 0.55) * minDim * 0.012 +
+        freq * minDim * 0.035 +
+        wave * minDim * 0.018;
       const rr = orbR * 1.08 + scallop;
       crownPts.push({
         x: orbX + Math.cos(ang) * rr,
@@ -1749,13 +1773,13 @@ export class RetroVisualizerRenderer {
     }
 
     traceSmoothSpline(ctx, crownPts, true);
-    ctx.strokeStyle = `hsla(${(baseHue + 8) % 360}, 95%, 7%, 0.88)`;
-    ctx.lineWidth = Math.max(10, minDim * 0.042);
+    ctx.strokeStyle = `hsla(${(baseHue + 8) % 360}, 95%, 7%, 0.84)`;
+    ctx.lineWidth = Math.max(9, minDim * 0.036);
     ctx.stroke();
 
     traceSmoothSpline(ctx, crownPts, true);
-    ctx.strokeStyle = `hsla(${(baseHue - 10 + 360) % 360}, 100%, 72%, ${0.42 + dyn * 0.3})`;
-    ctx.lineWidth = 2.2;
+    ctx.strokeStyle = `hsla(${(baseHue - 10 + 360) % 360}, 100%, 72%, ${0.4 + dyn * 0.25})`;
+    ctx.lineWidth = 2.0;
     ctx.stroke();
     ctx.restore();
 
@@ -1764,8 +1788,8 @@ export class RetroVisualizerRenderer {
     ctx.globalCompositeOperation = 'lighter';
 
     const sunGrad = ctx.createRadialGradient(orbX, orbY, 0, orbX, orbY, orbR * 1.2);
-    sunGrad.addColorStop(0, `hsla(${(baseHue - 14 + 360) % 360}, 70%, 90%, ${0.56 + dyn * 0.3})`);
-    sunGrad.addColorStop(0.42, `hsla(${(baseHue - 6 + 360) % 360}, 96%, 62%, ${0.4 + dyn * 0.24})`);
+    sunGrad.addColorStop(0, `hsla(${(baseHue - 14 + 360) % 360}, 70%, 90%, ${0.56 + dyn * 0.26})`);
+    sunGrad.addColorStop(0.42, `hsla(${(baseHue - 6 + 360) % 360}, 96%, 62%, ${0.38 + dyn * 0.22})`);
     sunGrad.addColorStop(0.78, `hsla(${baseHue}, 95%, 42%, ${0.14 + dyn * 0.1})`);
     sunGrad.addColorStop(1, 'rgba(0, 0, 0, 0)');
     ctx.fillStyle = sunGrad;
@@ -1773,15 +1797,15 @@ export class RetroVisualizerRenderer {
     ctx.arc(orbX, orbY, orbR * 1.2, 0, Math.PI * 2);
     ctx.fill();
 
-    const steps = 68;
+    const steps = 64;
     for (let layer = 0; layer < 2; layer++) {
       const beamPts: Point2D[] = [];
-      const amp = h * (0.055 + this.smoothMid * 0.12 + this.smoothBass * 0.06 - layer * 0.02) * sens;
-      const yBase = orbY + (layer === 0 ? 0 : Math.sin(this.flowTime * 1.1) * h * 0.04);
+      const amp = h * (0.048 + this.smoothMid * 0.085 + this.smoothBass * 0.045 - layer * 0.016) * sens;
+      const yBase = orbY + (layer === 0 ? 0 : Math.sin(this.flowTime * 0.55) * h * 0.025);
       for (let i = 0; i <= steps; i++) {
         const frac = i / steps;
-        const sample = sampleSmoothWave(frame.timeData, (frac * 0.84 + layer * 0.12) % 0.96);
-        const swell = Math.sin(frac * Math.PI * (2 + layer) + this.flowTime * (1.6 - layer * 0.45)) * h * 0.025;
+        const sample = this.sampleSmoothedWave((frac * 0.84 + layer * 0.12) % 0.96);
+        const swell = Math.sin(frac * Math.PI * (2 + layer) + this.flowTime * (0.75 - layer * 0.2)) * h * 0.018;
         beamPts.push({
           x: frac * w,
           y: yBase + swell + sample * amp,
@@ -1789,19 +1813,18 @@ export class RetroVisualizerRenderer {
       }
 
       traceSmoothSpline(ctx, beamPts, false);
-      ctx.strokeStyle = `hsla(${(baseHue - layer * 18 + 360) % 360}, 96%, 56%, ${0.15 + dyn * 0.12})`;
-      ctx.lineWidth = Math.max(12, minDim * (0.048 - layer * 0.015));
+      ctx.strokeStyle = `hsla(${(baseHue - layer * 18 + 360) % 360}, 96%, 56%, ${0.14 + dyn * 0.1})`;
+      ctx.lineWidth = Math.max(10, minDim * (0.04 - layer * 0.012));
       ctx.lineCap = 'round';
       ctx.stroke();
 
       traceSmoothSpline(ctx, beamPts, false);
-      ctx.strokeStyle = `rgba(225, 245, 255, ${(layer === 0 ? 0.56 : 0.34) + dyn * 0.3})`;
+      ctx.strokeStyle = `rgba(225, 245, 255, ${(layer === 0 ? 0.54 : 0.32) + dyn * 0.24})`;
       ctx.lineWidth = layer === 0 ? 1.8 : 1.1;
       ctx.stroke();
     }
 
     ctx.restore();
-    this.updateAndDrawSparks(ctx, w, h, reducedMotion);
 
     const vig = ctx.createRadialGradient(cx, cy, minDim * 0.28, cx, cy, maxDim * 0.72);
     vig.addColorStop(0, 'rgba(0, 0, 0, 0)');
@@ -1834,43 +1857,19 @@ export class RetroVisualizerRenderer {
 
     const baseHue =
       this.colorSpec.mode === 'cycle'
-        ? (344 + Math.sin(this.flowTime * 0.35) * 32 + this.sceneStage * 18 + 360) % 360
+        ? (344 + Math.sin(this.flowTime * 0.28) * 28 + 360) % 360
         : this.colorSpec.baseHue;
 
-    if (this.feedbackCanvas.width !== w || this.feedbackCanvas.height !== h) {
-      this.feedbackCanvas.width = w;
-      this.feedbackCanvas.height = h;
-    }
-    const fb = this.feedbackCtx;
-    if (fb) {
-      fb.clearRect(0, 0, w, h);
-      fb.drawImage(ctx.canvas, 0, 0, w, h);
-    }
+    const zoom = 1.018 + this.smoothBass * 0.02 + this.zoomKick * 0.014;
+    this.applyLiquidFeedback(ctx, w, h, zoom, 0, 0, 0, 0.86, reducedMotion, ox, oy);
 
-    ctx.fillStyle = '#000000';
-    ctx.fillRect(0, 0, w, h);
-
-    if (fb && !reducedMotion) {
-      const zoom = 1.044 + this.smoothBass * 0.045 + this.zoomKick * 0.042;
-      const microRot = this.spinDir * (0.006 + this.beatPunch * 0.012) * Math.sin(this.flowTime * 0.65);
-
-      ctx.save();
-      ctx.imageSmoothingEnabled = true;
-      ctx.globalAlpha = 0.87;
-      ctx.translate(ox, oy);
-      ctx.rotate(microRot);
-      ctx.scale(zoom, zoom);
-      ctx.drawImage(this.feedbackCanvas, -ox, -oy, w, h);
-      ctx.restore();
-    }
-
-    if (!reducedMotion && this.beatPunch > 0.72) {
-      this.spawnSparkBurst(ox, oy, 11, (baseHue + 18) % 360, minDim * 0.022, 'radial');
+    if (!reducedMotion && this.beatPunch > 0.84) {
+      this.spawnSparkBurst(ox, oy, 4, (baseHue + 18) % 360, minDim * 0.014, 'radial');
     }
 
     const moodGrad = ctx.createRadialGradient(ox, oy, minDim * 0.02, ox, oy, maxDim * 0.56);
-    moodGrad.addColorStop(0, `hsla(${baseHue}, 94%, 46%, ${0.16 + dyn * 0.18})`);
-    moodGrad.addColorStop(0.45, `hsla(${baseHue}, 88%, 24%, ${0.08 + dyn * 0.1})`);
+    moodGrad.addColorStop(0, `hsla(${baseHue}, 94%, 46%, ${0.16 + dyn * 0.16})`);
+    moodGrad.addColorStop(0.45, `hsla(${baseHue}, 88%, 24%, ${0.08 + dyn * 0.09})`);
     moodGrad.addColorStop(1, 'rgba(0, 0, 0, 0)');
     ctx.fillStyle = moodGrad;
     ctx.fillRect(0, 0, w, h);
@@ -1880,12 +1879,12 @@ export class RetroVisualizerRenderer {
     const petalCount = 34;
     const innerPts: Point2D[] = [];
     for (let i = 0; i < petalCount; i++) {
-      const ang = (i / petalCount) * Math.PI * 2 + this.swirlAngle * 0.25;
-      const bin = (frame.freqData[(i * 3 + 2) % 120] / 255) * sens;
+      const ang = (i / petalCount) * Math.PI * 2 + this.swirlAngle * 0.18;
+      const bin = this.smoothFreq[(i * 3 + 2) % 120] * sens;
       const jagged =
-        Math.sin(ang * 11 + this.flowTime * 1.6) * minDim * 0.054 +
-        Math.cos(ang * 7 - this.flowTime * 1.2) * minDim * 0.04;
-      const rr = minDim * (0.2 + this.smoothBass * 0.08 + this.beatPunch * 0.04) + jagged + bin * minDim * 0.075;
+        Math.sin(ang * 8 + this.flowTime * 0.9) * minDim * 0.036 +
+        Math.cos(ang * 5 - this.flowTime * 0.65) * minDim * 0.026;
+      const rr = minDim * (0.2 + this.smoothBass * 0.06 + this.beatPunch * 0.025) + jagged + bin * minDim * 0.055;
       innerPts.push({
         x: ox + Math.cos(ang) * rr,
         y: oy + Math.sin(ang) * rr,
@@ -1905,7 +1904,7 @@ export class RetroVisualizerRenderer {
         (r / rayCount) * Math.PI * 2 +
         this.swirlAngle * 0.35 +
         Math.sin(this.flowTime * 0.65 + r) * 0.12;
-      const energy = (frame.freqData[(r * 4 + 3) % 140] / 255) * sens;
+      const energy = this.sampleSmoothedFreqBin((r * 4 + 3) % 140) * sens;
       const innerR = minDim * (0.03 + energy * 0.03);
       const outerR = minDim * (0.18 + energy * 0.52 + this.smoothBass * 0.22 + this.beatPunch * 0.18);
 
@@ -1953,7 +1952,7 @@ export class RetroVisualizerRenderer {
       for (let i = 0; i < orbitSegs; i++) {
         const frac = i / orbitSegs;
         const ang = frac * Math.PI * 2;
-        const wave = sampleSmoothWave(frame.timeData, (frac * 0.92 + ring * 0.2) % 0.98);
+        const wave = this.sampleSmoothedWave((frac * 0.92 + ring * 0.2) % 0.98);
         const jitter =
           wave * minDim * 0.068 * sens +
           Math.sin(ang * (5 + ring * 2) + this.flowTime * 2.0) * minDim * 0.018;
@@ -1992,7 +1991,7 @@ export class RetroVisualizerRenderer {
         const frac = i / ribbonSteps;
         const yOff = (frac - 0.5) * spanH;
         const env = Math.sin(frac * Math.PI);
-        const wave = sampleSmoothWave(frame.timeData, (frac * 0.72 + r * 0.18) % 0.96);
+        const wave = this.sampleSmoothedWave((frac * 0.72 + r * 0.18) % 0.96);
         const twist =
           Math.sin(frac * Math.PI * (4.5 + r * 1.5) + phase) * minDim * 0.12 * env +
           wave * minDim * (0.21 + this.smoothTreble * 0.14) * sens * (0.3 + 0.7 * env);
@@ -2017,11 +2016,7 @@ export class RetroVisualizerRenderer {
     ctx.restore();
     this.updateAndDrawSparks(ctx, w, h, reducedMotion);
 
-    const vig = ctx.createRadialGradient(cx, cy, minDim * 0.26, cx, cy, maxDim * 0.74);
-    vig.addColorStop(0, 'rgba(0, 0, 0, 0)');
-    vig.addColorStop(1, 'rgba(0, 0, 0, 0.58)');
-    ctx.fillStyle = vig;
-    ctx.fillRect(0, 0, w, h);
+    this.drawDarkVignette(ctx, w, h, 0.26, 0.58);
   }
 
   /**
@@ -2046,34 +2041,12 @@ export class RetroVisualizerRenderer {
     const hotHue = (baseHue + 30) % 360;
     const emberHue = (baseHue - 12 + 360) % 360;
 
-    if (this.feedbackCanvas.width !== w || this.feedbackCanvas.height !== h) {
-      this.feedbackCanvas.width = w;
-      this.feedbackCanvas.height = h;
-    }
-    const fb = this.feedbackCtx;
-    if (fb) {
-      fb.clearRect(0, 0, w, h);
-      fb.drawImage(ctx.canvas, 0, 0, w, h);
-    }
-
-    ctx.fillStyle = '#000000';
-    ctx.fillRect(0, 0, w, h);
-
     // Dynamic whipping wind gusts & rising thermal convection smear
     const windGust = Math.sin(this.flowTime * 0.95) * 4.2 + Math.cos(this.flowTime * 2.1) * 2.4 * this.smoothMid;
-    if (fb && !reducedMotion) {
-      const lift = 4.2 + this.smoothBass * 9.5 + this.beatPunch * 6.5;
-      const tilt = windGust * 0.0018;
-
-      ctx.save();
-      ctx.imageSmoothingEnabled = true;
-      ctx.globalAlpha = 0.875;
-      ctx.translate(cx + windGust, h * 0.62 - lift);
-      ctx.rotate(tilt);
-      ctx.scale(1.016 + this.smoothBass * 0.022, 1.036 + this.smoothMid * 0.032 + this.zoomKick * 0.018);
-      ctx.drawImage(this.feedbackCanvas, -cx, -h * 0.62, w, h);
-      ctx.restore();
-    }
+    const lift = 4.2 + this.smoothBass * 9.5 + this.beatPunch * 6.5;
+    const tilt = windGust * 0.0018;
+    const fireZoom = 1.026 + this.smoothBass * 0.025 + this.zoomKick * 0.015;
+    this.applyLiquidFeedback(ctx, w, h, fireZoom, tilt, windGust, -lift, 0.875, reducedMotion, cx, h * 0.62);
 
     // Launch rising glowing embers across the flame bed on beats and snares
     if (!reducedMotion && (this.beatPunch > 0.52 || this.snarePunch > 0.55 || Math.random() < 0.25)) {
@@ -2132,8 +2105,8 @@ export class RetroVisualizerRenderer {
 
       for (let i = 0; i <= steps; i++) {
         const frac = i / steps;
-        const bin = (frame.freqData[Math.floor(frac * 96) + layer * 10] / 255) * sens;
-        const wave = sampleSmoothWave(frame.timeData, (frac * 0.78 + layer * 0.09) % 0.96);
+        const bin = this.sampleSmoothedFreqBin(Math.floor(frac * 96) + layer * 10) * sens;
+        const wave = this.sampleSmoothedWave((frac * 0.78 + layer * 0.09) % 0.96);
         const tongue = Math.abs(Math.sin(frac * Math.PI * (3.5 + layer * 1.2) + this.flowTime * (2.1 - layer * 0.28)));
         const taper = 0.22 + 0.78 * Math.sin(frac * Math.PI);
         pts.push({
@@ -2185,33 +2158,12 @@ export class RetroVisualizerRenderer {
         ? (272 + Math.cos(this.flowTime * 0.24) * 38 + 360) % 360
         : (this.colorSpec.baseHue + 42) % 360;
 
-    if (this.feedbackCanvas.width !== w || this.feedbackCanvas.height !== h) {
-      this.feedbackCanvas.width = w;
-      this.feedbackCanvas.height = h;
-    }
-    const fb = this.feedbackCtx;
-    if (fb) {
-      fb.clearRect(0, 0, w, h);
-      fb.drawImage(ctx.canvas, 0, 0, w, h);
-    }
-
-    ctx.fillStyle = '#000000';
-    ctx.fillRect(0, 0, w, h);
-
     // Sweeping polar curtain smear shifting direction smoothly across stages
-    if (fb && !reducedMotion) {
-      const driftX = Math.sin(this.flowTime * 0.58) * 3.2;
-      const liftY = 2.4 + this.smoothMid * 4.2 + this.beatPunch * 2.2;
-      const tilt = Math.sin(this.flowTime * 0.3) * 0.006 * this.spinDir;
-      ctx.save();
-      ctx.imageSmoothingEnabled = true;
-      ctx.globalAlpha = 0.895;
-      ctx.translate(cx + driftX, cy - liftY);
-      ctx.rotate(tilt);
-      ctx.scale(1.01 + this.smoothBass * 0.016, 1.026 + this.smoothMid * 0.022);
-      ctx.drawImage(this.feedbackCanvas, -cx, -cy, w, h);
-      ctx.restore();
-    }
+    const driftX = Math.sin(this.flowTime * 0.58) * 3.2;
+    const liftY = 2.4 + this.smoothMid * 4.2 + this.beatPunch * 2.2;
+    const tilt = Math.sin(this.flowTime * 0.3) * 0.006 * this.spinDir;
+    const auroraZoom = 1.018 + this.smoothBass * 0.018;
+    this.applyLiquidFeedback(ctx, w, h, auroraZoom, tilt, driftX, -liftY, 0.895, reducedMotion, cx, cy);
 
     // Subtle twinkling polar starfield in upper sky
     ctx.save();
@@ -2241,8 +2193,8 @@ export class RetroVisualizerRenderer {
 
       for (let i = 0; i <= steps; i++) {
         const frac = i / steps;
-        const wave = sampleSmoothWave(frame.timeData, (frac * 0.7 + c * 0.14) % 0.95);
-        const freq = (frame.freqData[(i * 2 + c * 14) % 140] / 255) * sens;
+        const wave = this.sampleSmoothedWave((frac * 0.7 + c * 0.14) % 0.95);
+        const freq = this.sampleSmoothedFreqBin((i * 2 + c * 14) % 140) * sens;
         const billow =
           Math.sin(frac * Math.PI * (2.4 + c * 0.55) + phase) * h * 0.145 +
           Math.cos(frac * Math.PI * 4.2 - phase * 0.8) * h * 0.06;
@@ -2257,7 +2209,7 @@ export class RetroVisualizerRenderer {
       const rayStep = 4;
       for (let i = 2; i < pts.length - 2; i += rayStep) {
         const p = pts[i];
-        const bin = (frame.freqData[(i * 3 + c * 12) % 150] / 255) * sens;
+        const bin = this.sampleSmoothedFreqBin((i * 3 + c * 12) % 150) * sens;
         const rayH = h * (0.14 + bin * 0.24 + this.smoothMid * 0.12);
         const rg = ctx.createLinearGradient(p.x, p.y, p.x + Math.sin(this.flowTime + i) * 14, p.y - rayH);
         rg.addColorStop(0, `hsla(${hue}, 100%, 66%, ${0.12 + bin * 0.2})`);
@@ -2311,32 +2263,9 @@ export class RetroVisualizerRenderer {
         : this.colorSpec.baseHue;
     const flareHue = (baseHue + 20) % 360;
 
-    if (this.feedbackCanvas.width !== w || this.feedbackCanvas.height !== h) {
-      this.feedbackCanvas.width = w;
-      this.feedbackCanvas.height = h;
-    }
-    const fb = this.feedbackCtx;
-    if (fb) {
-      fb.clearRect(0, 0, w, h);
-      fb.drawImage(ctx.canvas, 0, 0, w, h);
-    }
-
-    ctx.fillStyle = '#000000';
-    ctx.fillRect(0, 0, w, h);
-
-    if (fb && !reducedMotion) {
-      const zoom = 1.038 + this.smoothBass * 0.038 + this.zoomKick * 0.032;
-      const rot = this.spinDir * (0.005 + this.snarePunch * 0.009) * Math.sin(this.flowTime * 0.45);
-
-      ctx.save();
-      ctx.imageSmoothingEnabled = true;
-      ctx.globalAlpha = 0.87;
-      ctx.translate(ox, oy);
-      ctx.rotate(rot);
-      ctx.scale(zoom, zoom);
-      ctx.drawImage(this.feedbackCanvas, -ox, -oy, w, h);
-      ctx.restore();
-    }
+    const zoom = 1.038 + this.smoothBass * 0.038 + this.zoomKick * 0.032;
+    const rot = this.spinDir * (0.005 + this.snarePunch * 0.009) * Math.sin(this.flowTime * 0.45);
+    this.applyLiquidFeedback(ctx, w, h, zoom, rot, 0, 0, 0.87, reducedMotion, ox, oy);
 
     const eclipseR = minDim * (0.19 + this.smoothBass * 0.028 + this.beatPunch * 0.018);
 
@@ -2363,7 +2292,7 @@ export class RetroVisualizerRenderer {
       const span = 0.42 + this.smoothMid * 0.25;
       const aEnd = aStart + span;
       const aMid = (aStart + aEnd) * 0.5;
-      const bin = (frame.freqData[a * 16 + 4] / 255) * sens;
+      const bin = this.sampleSmoothedFreqBin(a * 16 + 4) * sens;
       const archH = eclipseR + minDim * (0.09 + bin * 0.22 + this.smoothBass * 0.12);
 
       ctx.beginPath();
@@ -2388,7 +2317,7 @@ export class RetroVisualizerRenderer {
     const rays = 38;
     for (let i = 0; i < rays; i++) {
       const ang = (i / rays) * Math.PI * 2 + this.swirlAngle * 0.24;
-      const bin = (frame.freqData[(i * 3 + 2) % 140] / 255) * sens;
+      const bin = this.sampleSmoothedFreqBin((i * 3 + 2) % 140) * sens;
       const len = minDim * (0.1 + bin * 0.44 + this.smoothBass * 0.16 + this.beatPunch * 0.14);
       const sx = ox + Math.cos(ang) * (eclipseR * 0.94);
       const sy = oy + Math.sin(ang) * (eclipseR * 0.94);
@@ -2415,8 +2344,8 @@ export class RetroVisualizerRenderer {
     for (let i = 0; i < segs; i++) {
       const frac = i / segs;
       const ang = frac * Math.PI * 2;
-      const wave = sampleSmoothWave(frame.timeData, frac * 0.92);
-      const freq = (frame.freqData[(i * 2) % 128] / 255) * sens;
+      const wave = this.sampleSmoothedWave(frac * 0.92);
+      const freq = this.sampleSmoothedFreqBin((i * 2) % 128) * sens;
       const prominence =
         Math.max(0, Math.sin(ang * 4 + this.flowTime * 1.2)) * minDim * 0.065 * (0.35 + this.smoothMid) +
         freq * minDim * 0.075 +
@@ -2469,11 +2398,7 @@ export class RetroVisualizerRenderer {
     ctx.fill();
     ctx.restore();
 
-    const vig = ctx.createRadialGradient(cx, cy, minDim * 0.3, cx, cy, maxDim * 0.74);
-    vig.addColorStop(0, 'rgba(0, 0, 0, 0)');
-    vig.addColorStop(1, 'rgba(0, 0, 0, 0.52)');
-    ctx.fillStyle = vig;
-    ctx.fillRect(0, 0, w, h);
+    this.drawDarkVignette(ctx, w, h, 0.3, 0.52);
   }
 
   /**
@@ -2496,37 +2421,15 @@ export class RetroVisualizerRenderer {
     const ox = cx + this.focalX * w * 0.14;
     const oy = cy + this.focalY * h * 0.12;
 
-    if (this.feedbackCanvas.width !== w || this.feedbackCanvas.height !== h) {
-      this.feedbackCanvas.width = w;
-      this.feedbackCanvas.height = h;
-    }
-    const fb = this.feedbackCtx;
-    if (fb) {
-      fb.clearRect(0, 0, w, h);
-      fb.drawImage(ctx.canvas, 0, 0, w, h);
-    }
-
     const baseHue = this.getHue(0);
 
-    ctx.fillStyle = '#000000';
-    ctx.fillRect(0, 0, w, h);
-
     // Alternates between hypnotic outward bloom & inward prism collapse across stages
-    if (fb && !reducedMotion) {
-      const collapse = this.morphWeights[2] > 0.5;
-      const zoom = collapse
-        ? 0.982 - this.smoothBass * 0.016
-        : 1.024 + this.smoothBass * 0.034 + this.zoomKick * 0.022;
-      const rot = this.spinDir * (0.014 + this.smoothMid * 0.016) * Math.sin(this.flowTime * 0.42 + 0.6);
-      ctx.save();
-      ctx.imageSmoothingEnabled = true;
-      ctx.globalAlpha = 0.89;
-      ctx.translate(ox, oy);
-      ctx.rotate(rot);
-      ctx.scale(zoom, zoom);
-      ctx.drawImage(this.feedbackCanvas, -ox, -oy, w, h);
-      ctx.restore();
-    }
+    const collapse = this.morphWeights[2] > 0.5;
+    const zoom = collapse
+      ? 0.982 - this.smoothBass * 0.016
+      : 1.024 + this.smoothBass * 0.034 + this.zoomKick * 0.022;
+    const rot = this.spinDir * (0.014 + this.smoothMid * 0.016) * Math.sin(this.flowTime * 0.42 + 0.6);
+    this.applyLiquidFeedback(ctx, w, h, zoom, rot, 0, 0, 0.89, reducedMotion, ox, oy);
 
     // Morphing symmetry folds (6 <-> 8 <-> 10)
     const folds = Math.max(6, Math.round(this.symmetrySmooth) + 2);
@@ -2534,8 +2437,8 @@ export class RetroVisualizerRenderer {
     const petalPts: Point2D[] = [];
     for (let i = 0; i <= segs; i++) {
       const frac = i / segs;
-      const wave = sampleSmoothWave(frame.timeData, frac * 0.78);
-      const freq = (frame.freqData[(i * 3 + 4) % 120] / 255) * sens;
+      const wave = this.sampleSmoothedWave(frac * 0.78);
+      const freq = this.sampleSmoothedFreqBin((i * 3 + 4) % 120) * sens;
       const r = minDim * (0.04 + frac * (0.36 + this.smoothBass * 0.18 + this.beatPunch * 0.07));
       const ang =
         Math.sin(frac * Math.PI * (1.8 + this.morphWeights[1] * 1.4) + this.flowTime * 1.35) * 0.52 +
@@ -2596,11 +2499,7 @@ export class RetroVisualizerRenderer {
 
     ctx.restore();
 
-    const vig = ctx.createRadialGradient(cx, cy, minDim * 0.28, cx, cy, maxDim * 0.74);
-    vig.addColorStop(0, 'rgba(0, 0, 0, 0)');
-    vig.addColorStop(1, 'rgba(0, 0, 0, 0.55)');
-    ctx.fillStyle = vig;
-    ctx.fillRect(0, 0, w, h);
+    this.drawDarkVignette(ctx, w, h, 0.28, 0.55);
   }
 
   /**
@@ -2621,9 +2520,10 @@ export class RetroVisualizerRenderer {
     const cx = w * 0.5 + this.focalX * w * 0.38;
     const cy = h * 0.5 + this.focalY * h * 0.32;
     const minDim = Math.min(w, h);
-    const speed = reducedMotion
-      ? 0.0025
-      : 0.006 + this.smoothBass * 0.024 + this.beatPunch * 0.02 + frame.beat * 0.01;
+    const speed =
+      (reducedMotion
+        ? 0.0025
+        : 0.006 + this.smoothBass * 0.024 + this.beatPunch * 0.02 + this.smoothBeat * 0.01) * this.stepScale;
 
     ctx.save();
     ctx.globalCompositeOperation = 'lighter';
@@ -2729,15 +2629,19 @@ export class RetroVisualizerRenderer {
     innerFrac = 0.24,
     edgeOpacity = 0.72,
   ): void {
-    const cx = w * 0.5;
-    const cy = h * 0.5;
-    const minDim = Math.min(w, h);
-    const maxDim = Math.max(w, h);
-    const vig = ctx.createRadialGradient(cx, cy, minDim * innerFrac, cx, cy, maxDim * 0.72);
-    vig.addColorStop(0, 'rgba(0, 0, 0, 0)');
-    vig.addColorStop(0.65, `rgba(0, 0, 0, ${(edgeOpacity * 0.42).toFixed(3)})`);
-    vig.addColorStop(1, `rgba(0, 0, 0, ${edgeOpacity.toFixed(3)})`);
-    ctx.fillStyle = vig;
+    const key = `${w}x${h}:${innerFrac}:${edgeOpacity}`;
+    if (!this.vignetteCache || this.vignetteCache.key !== key) {
+      const cx = w * 0.5;
+      const cy = h * 0.5;
+      const minDim = Math.min(w, h);
+      const maxDim = Math.max(w, h);
+      const grad = ctx.createRadialGradient(cx, cy, minDim * innerFrac, cx, cy, maxDim * 0.72);
+      grad.addColorStop(0, 'rgba(0, 0, 0, 0)');
+      grad.addColorStop(0.65, `rgba(0, 0, 0, ${(edgeOpacity * 0.42).toFixed(3)})`);
+      grad.addColorStop(1, `rgba(0, 0, 0, ${edgeOpacity.toFixed(3)})`);
+      this.vignetteCache = { key, grad };
+    }
+    ctx.fillStyle = this.vignetteCache.grad;
     ctx.fillRect(0, 0, w, h);
   }
 
@@ -2863,8 +2767,8 @@ export class RetroVisualizerRenderer {
         const frac = i / steps;
         const along = (frac - 0.5) * span * 2;
         const env = Math.sin(frac * Math.PI);
-        const wave = sampleSmoothWave(frame.timeData, (frac * 0.8 + a * 0.17) % 0.96);
-        const freq = (frame.freqData[(i * 2 + a * 18) % 140] / 255) * sens;
+        const wave = this.sampleSmoothedWave((frac * 0.8 + a * 0.17) % 0.96);
+        const freq = this.sampleSmoothedFreqBin((i * 2 + a * 18) % 140) * sens;
         const crackle =
           (this.snarePunch > 0.25 || this.beatPunch > 0.45) && !reducedMotion
             ? Math.sin(i * 17.3 + this.flowTime * 42 + a * 9) * minDim * 0.036 * Math.max(this.snarePunch, this.beatPunch)
@@ -3022,8 +2926,8 @@ export class RetroVisualizerRenderer {
 
       for (let i = startI; i <= endI; i++) {
         const theta = (i / ringSegs) * Math.PI * 2 + this.swirlAngle * 0.12 * this.spinDir;
-        const bin = (frame.freqData[(i * 2 + spec.freqOffset) % 128] / 255) * sens;
-        const wave = sampleSmoothWave(frame.timeData, (i / ringSegs) % 0.98);
+        const bin = this.sampleSmoothedFreqBin((i * 2 + spec.freqOffset) % 128) * sens;
+        const wave = this.sampleSmoothedWave((i / ringSegs) % 0.98);
         const r =
           spec.radius +
           bin * minDim * 0.062 +
@@ -3292,8 +3196,8 @@ export class RetroVisualizerRenderer {
           frac * Math.PI * (5.5 + this.morphWeights[0] * 1.5) * armDir +
           this.swirlAngle * 0.65 * this.spinDir +
           armOffset;
-        const wave = sampleSmoothWave(frame.timeData, (frac * 0.85 + arm * 0.13) % 0.96);
-        const freq = (frame.freqData[(i * 2 + arm * 20) % 128] / 255) * sens;
+        const wave = this.sampleSmoothedWave((frac * 0.85 + arm * 0.13) % 0.96);
+        const freq = this.sampleSmoothedFreqBin((i * 2 + arm * 20) % 128) * sens;
         const r =
           frac * minDim * (0.36 + this.smoothBass * 0.1 + this.beatPunch * 0.04) +
           wave * minDim * 0.036 * sens +
@@ -3444,8 +3348,9 @@ export class RetroVisualizerRenderer {
     ctx.globalCompositeOperation = 'lighter';
     for (let i = this.ripples.length - 1; i >= 0; i--) {
       const rp = this.ripples[i];
-      rp.r += reducedMotion ? 1.0 : 2.9 + this.smoothBass * 5.6 + this.beatPunch * 3.0;
-      rp.alpha *= 0.95;
+      const step = this.stepScale;
+      rp.r += (reducedMotion ? 1.0 : 2.9 + this.smoothBass * 5.6 + this.beatPunch * 3.0) * step;
+      rp.alpha *= Math.pow(0.95, step);
       if (rp.alpha < 0.02 || rp.r > Math.max(w, h) * 0.72) {
         this.ripples.splice(i, 1);
         continue;
@@ -3456,7 +3361,7 @@ export class RetroVisualizerRenderer {
       const lobes = Math.round(this.symmetrySmooth);
       for (let s = 0; s < segs; s++) {
         const ang = (s / segs) * Math.PI * 2;
-        const bin = (frame.freqData[(s * 2) % 120] / 255) * sens;
+        const bin = this.sampleSmoothedFreqBin((s * 2) % 120) * sens;
         const wob =
           Math.sin(ang * lobes + this.flowTime * 2.4 + rp.wobbleSeed) * 8 + bin * 16;
         ringPts.push({
@@ -3476,7 +3381,7 @@ export class RetroVisualizerRenderer {
     const crestR = minDim * (0.14 + this.smoothBass * 0.06 + this.beatPunch * 0.04);
     for (let i = 0; i < crestSegs; i++) {
       const a = (i / crestSegs) * Math.PI * 2 + this.swirlAngle * 0.5 * this.spinDir;
-      const wv = sampleSmoothWave(frame.timeData, (i / crestSegs) % 0.96);
+      const wv = this.sampleSmoothedWave((i / crestSegs) % 0.96);
       const rr = crestR + wv * minDim * 0.042 * sens;
       crestPts.push({
         x: cx + Math.cos(a) * rr,
@@ -3595,8 +3500,8 @@ export class RetroVisualizerRenderer {
 
       for (let i = 0; i < segs; i++) {
         const ang = (i / segs) * Math.PI * 2 + this.swirlAngle * 0.52 * dir * this.spinDir;
-        const bin = (frame.freqData[(i * 2 + layer * 24) % 128] / 255) * sens;
-        const wave = sampleSmoothWave(frame.timeData, (i / segs) % 0.97);
+        const bin = this.sampleSmoothedFreqBin((i * 2 + layer * 24) % 128) * sens;
+        const wave = this.sampleSmoothedWave((i / segs) % 0.97);
         const harmonic = Math.sin((i / segs) * Math.PI * 2 * lobes + this.flowTime * 2.2 * dir) * lobeDepth;
         const r = baseR + harmonic + bin * minDim * 0.095 + wave * minDim * 0.042 * sens;
         pts.push({
@@ -3736,7 +3641,7 @@ export class RetroVisualizerRenderer {
     const ringVerts: Point2D[][] = [];
 
     for (let ring = 0; ring < ringCount; ring++) {
-      const bin = (frame.freqData[ring * 12 + 4] / 255) * sens;
+      const bin = this.sampleSmoothedFreqBin(ring * 12 + 4) * sens;
       const r =
         minDim *
         (0.11 +

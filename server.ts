@@ -191,6 +191,26 @@ interface RoomState {
 }
 
 const rooms = new Map<string, RoomState>();
+const guildActiveRoomIds = new Map<string, string>();
+const DISCORD_SNOWFLAKE_RE = /^\d{15,22}$/;
+
+function resolveDiscordCommandRoom(channelId?: string, guildId?: string): RoomState {
+  const channelRoomKey = channelId && ROOM_ID_RE.test(`ch-${channelId}`) ? `ch-${channelId}` : 'discord-global';
+  const existingChannelRoom = rooms.get(channelRoomKey);
+  if (existingChannelRoom && existingChannelRoom.clients.size > 0) {
+    return existingChannelRoom;
+  }
+  if (guildId && DISCORD_SNOWFLAKE_RE.test(guildId)) {
+    const activeGuildRoomId = guildActiveRoomIds.get(guildId);
+    if (activeGuildRoomId) {
+      const guildRoom = rooms.get(activeGuildRoomId);
+      if (guildRoom && guildRoom.clients.size > 0) {
+        return guildRoom;
+      }
+    }
+  }
+  return getOrCreateRoom(channelRoomKey);
+}
 
 function getOrCreateRoom(roomId: string): RoomState {
   let room = rooms.get(roomId);
@@ -1101,6 +1121,7 @@ app.post(
       type?: number;
       application_id?: string;
       token?: string;
+      guild_id?: string;
       channel_id?: string;
       member?: { nick?: string; user?: { global_name?: string; username?: string } };
       user?: { global_name?: string; username?: string };
@@ -1132,6 +1153,7 @@ app.post(
       const isEntryPoint = interaction.data?.type === 4;
       lastDiscordCommandName = cmdName;
       const channelId = interaction.channel_id;
+      const guildId = interaction.guild_id;
       const options = interaction.data?.options ?? [];
       const requester =
         interaction.member?.nick ||
@@ -1140,17 +1162,12 @@ app.post(
         interaction.user?.global_name ||
         interaction.user?.username ||
         'Discord User';
-      const roomKey = channelId && ROOM_ID_RE.test(`ch-${channelId}`) ? `ch-${channelId}` : 'discord-global';
-      const room = getOrCreateRoom(roomKey);
+      const channelRoomKey = channelId && ROOM_ID_RE.test(`ch-${channelId}`) ? `ch-${channelId}` : 'discord-global';
 
       if (isEntryPoint || cmdName === 'visualizer' || cmdName === 'launch') {
-        for (const opt of options) {
-          if (opt.name === 'style' && typeof opt.value === 'string' && VALID_VISUALIZER_MODES.has(opt.value)) {
-            room.visualizerMode = opt.value;
-          }
-          if (opt.name === 'color' && typeof opt.value === 'string' && VALID_COLOR_IDS.has(opt.value)) {
-            room.visualizerColorId = opt.value;
-          }
+        const room = getOrCreateRoom(channelRoomKey);
+        if (guildId && DISCORD_SNOWFLAKE_RE.test(guildId)) {
+          guildActiveRoomIds.set(guildId, channelRoomKey);
         }
         room.isPlaying = true;
         room.updatedBy = requester;
@@ -1162,6 +1179,8 @@ app.post(
         res.json({ type: 12 });
         return;
       }
+
+      const room = resolveDiscordCommandRoom(channelId, guildId);
 
       if (cmdName === 'vp') {
         const query = options.find((o) => o.name === 'song')?.value || '';
@@ -3105,48 +3124,6 @@ app.post('/api/discord/register-commands', async (_req: Request, res: Response) 
       type: 1,
       integration_types: [0, 1],
       contexts: [0, 1, 2],
-      options: [
-        {
-          name: 'style',
-          description: 'Pick a visualizer style to open with',
-          type: 3,
-          required: false,
-          choices: [
-            { name: 'Water', value: 'ambience' },
-            { name: 'Starburst', value: 'wmp-starburst' },
-            { name: 'Firestorm', value: 'firestorm' },
-            { name: 'Aurora', value: 'aurora' },
-            { name: 'Solar Eclipse', value: 'eclipse' },
-            { name: 'Kaleidoscope', value: 'kaleidoscope' },
-            { name: 'Electric Nebula', value: 'electric-nebula' },
-            { name: 'Planet Earth', value: 'planet-earth' },
-            { name: 'Fractal Spiral', value: 'fractal-spiral' },
-            { name: 'Liquid Chrome', value: 'liquid-chrome' },
-            { name: 'Optical Vortex', value: 'optical-vortex' },
-            { name: 'Escher Cubes', value: 'escher-cubes' },
-            { name: 'Liquid Silk', value: 'alchemy' },
-            { name: 'Color Swirl', value: 'milkdrop-vortex' },
-            { name: 'Star Tunnel', value: 'starfield-tunnel' },
-            { name: 'Lava Lamp', value: 'geiss-plasma' },
-            { name: 'Classic Bars', value: 'bars-waves' },
-          ],
-        },
-        {
-          name: 'color',
-          description: 'Pick a visualizer color theme',
-          type: 3,
-          required: false,
-          choices: [
-            { name: 'Auto', value: 'cycle' },
-            { name: 'Blue', value: 'cobalt' },
-            { name: 'Green', value: 'emerald' },
-            { name: 'Purple', value: 'violet' },
-            { name: 'Gold', value: 'amber' },
-            { name: 'Red', value: 'crimson' },
-            { name: 'Pink', value: 'rose' },
-          ],
-        },
-      ],
     },
     {
       name: 'vp',
@@ -3284,7 +3261,7 @@ function attachRoomWebSocketServer(server: http.Server): void {
   server.on('upgrade', (request, socket, head) => {
     try {
       const reqUrl = new URL(request.url || '/', `http://${request.headers.host || 'localhost'}`);
-      if (reqUrl.pathname === '/ws/room') {
+      if (reqUrl.pathname === '/ws/room' || reqUrl.pathname === '/.proxy/ws/room') {
         wss.handleUpgrade(request, socket, head, (ws) => {
           wss.emit('connection', ws, request);
         });
@@ -3302,6 +3279,7 @@ function attachRoomWebSocketServer(server: http.Server): void {
       let msg: {
         type?: string;
         roomId?: string;
+        guildId?: string;
         name?: string;
         avatarUrl?: string;
         source?: string;
@@ -3368,6 +3346,11 @@ function attachRoomWebSocketServer(server: http.Server): void {
         room.clients.set(ws, participant);
         room.lastActivityAt = Date.now();
         activeRoom = room;
+
+        const cleanGuildId = typeof msg.guildId === 'string' ? msg.guildId.trim() : '';
+        if (source === 'discord' && DISCORD_SNOWFLAKE_RE.test(cleanGuildId)) {
+          guildActiveRoomIds.set(cleanGuildId, roomId);
+        }
 
         // Send authoritative state to the joining client and broadcast updated presence to everyone
         ws.send(JSON.stringify({ type: 'room:init', state: serializeRoom(room), selfId: participantId }));
@@ -3509,7 +3492,7 @@ async function startServer(): Promise<void> {
 
     app.get('*', (req, res) => {
       // Never serve index.html for missing JS/CSS/image/font assets (prevents MIME-type white screen)
-      if (/\.(?:js|mjs|css|map|png|jpe?g|gif|svg|ico|webp|woff2?|ttf|json|webmanifest)$/i.test(req.path)) {
+      if (/\.(?:js|mjs|css|map|png|jpe?g|gif|svg|ico|webp|mp4|webm|woff2?|ttf|json|webmanifest)$/i.test(req.path)) {
         res.status(404).end();
         return;
       }

@@ -13,8 +13,11 @@ import { useRoomSync } from './hooks/useRoomSync';
 import { audioEngine } from './lib/audioEngine';
 import {
   connectDiscordActivity,
+  getDiscordGuildIdFromUrl,
   getInitialRoomIdFromUrl,
+  hasEagerDiscordSdk,
   isRunningInsideDiscord,
+  updateDiscordRichPresence,
   type DiscordActivitySession,
 } from './lib/discordActivity';
 import {
@@ -241,15 +244,20 @@ export default function App() {
 
     const inDiscordNow = isRunningInsideDiscord();
     if (inDiscordNow) {
-      // Start visuals immediately when launched inside Discord VC
-      const first = BUILTIN_SYNTH_TRACKS[0];
-      if (first.synthPresetId) {
-        audioEngine.playSynth(first.synthPresetId, first.durationSec);
-        setIsPlaying(true);
-        if (audioEngine.isContextSuspended()) {
-          window.addEventListener('pointerdown', unlockOnGesture, { passive: true });
-          window.addEventListener('keydown', unlockOnGesture, { passive: true });
+      // Start visuals immediately when launched inside Discord VC (never let AudioContext restrictions block SDK init)
+      try {
+        const first = BUILTIN_SYNTH_TRACKS[0];
+        if (first.synthPresetId) {
+          audioEngine.playSynth(first.synthPresetId, first.durationSec);
+          setIsPlaying(true);
+          if (audioEngine.isContextSuspended()) {
+            window.addEventListener('pointerdown', unlockOnGesture, { passive: true });
+            window.addEventListener('keydown', unlockOnGesture, { passive: true });
+          }
         }
+      } catch {
+        window.addEventListener('pointerdown', unlockOnGesture, { passive: true });
+        window.addEventListener('keydown', unlockOnGesture, { passive: true });
       }
     }
 
@@ -265,8 +273,8 @@ export default function App() {
 
     const initDiscord = async () => {
       try {
-        // Inside Discord, connect immediately using the eager SDK (only wait on config if outside discordsays.com)
-        const cfg = inDiscordNow ? null : await configPromise;
+        // Inside Discord, connect immediately when eager SDK is already bootstrapped; otherwise await config for clientId
+        const cfg = inDiscordNow && hasEagerDiscordSdk() ? null : await configPromise;
         if (cancelled) return;
 
         const { session, cleanup } = await connectDiscordActivity(cfg, (isPip) => {
@@ -398,6 +406,7 @@ export default function App() {
     sendCommand: sendRoomCommand,
   } = useRoomSync({
     roomId: activeRoomId,
+    guildId: getDiscordGuildIdFromUrl(),
     displayName: discordSession.user?.displayName || 'Listener',
     avatarUrl: discordSession.user?.avatarUrl,
     source: discordSession.inDiscord ? 'discord' : 'web',
@@ -535,6 +544,58 @@ export default function App() {
       // Ignore storage restrictions
     }
   }, [skinId, visualizerMode, visualizerColorId, customColorHex, activeEqPresetId, starTunnelSpeed]);
+
+  // Keep Discord Rich Presence live-synced with the active visualizer, now-playing track, and room listeners
+  useEffect(() => {
+    if (!discordSession.inDiscord || !discordSession.ready) return;
+
+    const timer = window.setTimeout(() => {
+      const vizMeta = VISUALIZER_MODES.find((v) => v.id === visualizerMode);
+      const vizName = vizMeta?.name ?? 'Star Tunnel';
+      const vizCollection = vizMeta?.collection ?? 'Classic';
+      const colorName =
+        visualizerColorId === 'custom'
+          ? 'Custom'
+          : VISUALIZER_COLORS.find((c) => c.id === visualizerColorId)?.name ?? 'Auto';
+
+      const isLive = inputKind === 'tab-capture';
+      const details = isLive
+        ? `${vizName} • Live Audio`
+        : isPlaying && currentTrack
+          ? `${vizName} • ${currentTrack.title}${currentTrack.artist ? ` — ${currentTrack.artist}` : ''}`
+          : `${vizName} Visualizer`;
+
+      const listenerCount = Math.max(1, roomParticipants.length);
+      const state =
+        listenerCount > 1
+          ? `Listening together • ${vizCollection}`
+          : `${vizCollection} Collection • ${colorName}`;
+
+      void updateDiscordRichPresence({
+        details,
+        state,
+        visualizerMode,
+        visualizerName: vizName,
+        isPlaying,
+        isLiveCapture: isLive,
+        roomId: activeRoomId || discordSession.roomId,
+        participantCount: listenerCount,
+      });
+    }, 650);
+
+    return () => window.clearTimeout(timer);
+  }, [
+    discordSession.inDiscord,
+    discordSession.ready,
+    discordSession.roomId,
+    visualizerMode,
+    visualizerColorId,
+    currentTrack,
+    isPlaying,
+    inputKind,
+    activeRoomId,
+    roomParticipants.length,
+  ]);
 
   const captureRefreshedSessionHeader = useCallback(
     (resp: Response) => {

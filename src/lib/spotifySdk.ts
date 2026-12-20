@@ -11,17 +11,40 @@ export interface SpotifySdkTrackInfo {
   durationMs: number;
 }
 
+export interface SpotifySdkRestrictions {
+  seeking: boolean;
+  skippingPrev: boolean;
+  skippingNext: boolean;
+  togglingShuffle: boolean;
+  togglingRepeat: boolean;
+  pausing: boolean;
+  resuming: boolean;
+}
+
 export interface SpotifySdkStateSnapshot {
   paused: boolean;
   positionMs: number;
   durationMs: number;
   track: SpotifySdkTrackInfo | null;
+  restrictions: SpotifySdkRestrictions;
 }
+
+export type SpotifySdkStateUpdate = SpotifySdkStateSnapshot;
 
 interface RawSpotifyPlaybackState {
   paused?: boolean;
   position?: number;
   duration?: number;
+  disallows?: {
+    seeking?: boolean;
+    skipping_prev?: boolean;
+    skipping_next?: boolean;
+    toggling_shuffle?: boolean;
+    toggling_repeat_context?: boolean;
+    toggling_repeat_track?: boolean;
+    pausing?: boolean;
+    resuming?: boolean;
+  };
   track_window?: {
     current_track?: {
       id?: string;
@@ -85,11 +108,21 @@ function mapRawState(state: RawSpotifyPlaybackState | null): SpotifySdkStateSnap
         }
       : null;
 
+  const d = state.disallows ?? {};
   return {
     paused: state.paused,
     positionMs: state.position ?? 0,
     durationMs: state.duration ?? rawTrack?.duration_ms ?? 0,
     track,
+    restrictions: {
+      seeking: Boolean(d.seeking),
+      skippingPrev: Boolean(d.skipping_prev),
+      skippingNext: Boolean(d.skipping_next),
+      togglingShuffle: Boolean(d.toggling_shuffle),
+      togglingRepeat: Boolean(d.toggling_repeat_context || d.toggling_repeat_track),
+      pausing: Boolean(d.pausing),
+      resuming: Boolean(d.resuming),
+    },
   };
 }
 
@@ -182,7 +215,11 @@ export async function connectSpotifyWebPlayer(
     });
 
     player.addListener('account_error', () => {
-      finish({ ok: false, error: 'Spotify Premium is required for full-length in-browser Spotify playback.' });
+      finish({
+        ok: false,
+        error:
+          'Spotify Premium lets you play any track, podcast episode or audiobook, ad-free and with better audio quality. Go to spotify.com/premium to try it for free.',
+      });
     });
 
     player.addListener('initialization_error', () => {

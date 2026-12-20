@@ -145,7 +145,7 @@ export const VISUALIZER_MODES: VisualizerOption[] = [
     id: 'firestorm',
     collection: 'Classic',
     name: 'Firestorm',
-    description: 'Rising molten flame waves and glowing heat trails on black',
+    description: 'Roaring, flickering real flames and leaping fire tongues surging to the beat',
   },
   {
     id: 'aurora',
@@ -166,16 +166,10 @@ export const VISUALIZER_MODES: VisualizerOption[] = [
     description: 'Blooming symmetrical stained-glass petals radiating from center',
   },
   {
-    id: 'electric-nebula',
-    collection: 'Space',
-    name: 'Electric Nebula',
-    description: 'Swirling deep-space plasma clouds crackling with audio arcs',
-  },
-  {
     id: 'planet-earth',
     collection: 'Space',
     name: 'Planet Earth',
-    description: 'Spinning 3D Earth in space with city lights, clouds, and orbit wave',
+    description: 'Spinning 3D Earth in space with city lights, clouds, and starfield',
   },
   {
     id: 'fractal-spiral',
@@ -184,22 +178,16 @@ export const VISUALIZER_MODES: VisualizerOption[] = [
     description: 'Breathing spiral fractal tunnel twisting smoothly with the bass',
   },
   {
-    id: 'liquid-chrome',
-    collection: 'Fluid',
-    name: 'Liquid Chrome',
-    description: 'Flowing metallic mercury ripples warping and shimmering on black',
-  },
-  {
-    id: 'optical-vortex',
-    collection: 'Geometric',
-    name: 'Optical Vortex',
-    description: 'Hypnotic spinning optical warp grid pulsed with glowing rings',
-  },
-  {
     id: 'escher-cubes',
     collection: 'Geometric',
     name: 'Escher Cubes',
     description: 'Infinite isometric 3D cube hall zooming and shifting to the beat',
+  },
+  {
+    id: 'all-seeing-eye',
+    collection: 'Retro Art',
+    name: 'Cosmic Eye',
+    description: 'Animated 3D surreal eye that looks around, blinks, and dilates to the beat',
   },
   {
     id: 'alchemy',
@@ -217,13 +205,13 @@ export const VISUALIZER_MODES: VisualizerOption[] = [
     id: 'starfield-tunnel',
     collection: 'Space',
     name: 'Star Tunnel',
-    description: 'Curving 3D light tunnel and streaming starlight',
+    description: 'Curving 3D galaxy tunnel with sweeping turns, twinkling stars, and beat shockwaves',
   },
   {
     id: 'geiss-plasma',
     collection: 'Fluid',
     name: 'Lava Lamp',
-    description: 'Shifting marbled color clouds with a glowing center wave',
+    description: 'Glowing molten wax blobs merging, rising, and floating with shimmering bubbles',
   },
   {
     id: 'avs-fractal',
@@ -253,7 +241,7 @@ export const VISUALIZER_MODES: VisualizerOption[] = [
     id: 'plenoptic',
     collection: 'Space',
     name: 'Night Sky',
-    description: 'Soft drifting starlight trails flowing outward from center',
+    description: 'Deep starry night sky with twinkling stars, Milky Way dust, and pulsing starlight',
   },
 ];
 

@@ -13,6 +13,7 @@ const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
 const app = express();
+app.set('trust proxy', 1);
 
 // If Discord's Activity proxy ever forwards a leading /.proxy prefix, normalize it cleanly
 app.use((req, _res, next) => {
@@ -33,12 +34,10 @@ const VALID_VISUALIZER_MODES = new Set([
   'aurora',
   'eclipse',
   'kaleidoscope',
-  'electric-nebula',
   'planet-earth',
   'fractal-spiral',
-  'liquid-chrome',
-  'optical-vortex',
   'escher-cubes',
+  'all-seeing-eye',
   'alchemy',
   'milkdrop-vortex',
   'starfield-tunnel',
@@ -92,6 +91,10 @@ interface RoomQueueTrack {
   synthPresetId?: 'y2k-trance' | 'jungle-97' | 'acid-303' | 'triphop-01';
   requestedBy?: string;
   spotifyUri?: string;
+  spotifyId?: string;
+  explicit?: boolean;
+  mediaType?: 'track' | 'episode';
+  showName?: string;
 }
 
 const BUILTIN_ROOM_DEMO_TRACKS: RoomQueueTrack[] = [
@@ -140,12 +143,10 @@ const VISUALIZER_STYLE_ALIASES: Array<{ id: string; aliases: string[] }> = [
   { id: 'aurora', aliases: ['aurora', 'lights', 'northern'] },
   { id: 'eclipse', aliases: ['eclipse', 'solar', 'sun'] },
   { id: 'kaleidoscope', aliases: ['kaleidoscope', 'kaleid', 'mirror'] },
-  { id: 'electric-nebula', aliases: ['nebula', 'electric-nebula', 'electric', 'lightning'] },
   { id: 'planet-earth', aliases: ['earth', 'planet', 'planet-earth', 'globe', 'world'] },
   { id: 'fractal-spiral', aliases: ['fractal', 'spiral', 'fractal-spiral'] },
-  { id: 'liquid-chrome', aliases: ['chrome', 'liquid-chrome', 'mercury', 'metal'] },
-  { id: 'optical-vortex', aliases: ['vortex', 'optical', 'optical-vortex', 'hypno'] },
   { id: 'escher-cubes', aliases: ['escher', 'cubes', 'escher-cubes', 'cube'] },
+  { id: 'all-seeing-eye', aliases: ['eye', 'cosmic-eye', 'eyeball', 'all-seeing-eye'] },
   { id: 'alchemy', aliases: ['silk', 'liquid-silk', 'alchemy'] },
   { id: 'milkdrop-vortex', aliases: ['swirl', 'color-swirl', 'milkdrop', 'milkdrop-vortex'] },
   { id: 'starfield-tunnel', aliases: ['tunnel', 'star-tunnel', 'starfield', 'starfield-tunnel'] },
@@ -465,7 +466,7 @@ async function unpackSpotifyCollectionWithToken(
 ): Promise<{ tracks: RoomQueueTrack[]; playlistTitle?: string } | null> {
   const endpoint =
     kind === 'playlist'
-      ? `https://api.spotify.com/v1/playlists/${encodeURIComponent(id)}?fields=name,images,tracks.items(track(id,uri,name,duration_ms,preview_url,external_urls,artists(name),album(name,images)))`
+      ? `https://api.spotify.com/v1/playlists/${encodeURIComponent(id)}?fields=name,images,tracks.items(track(id,uri,name,explicit,duration_ms,preview_url,external_urls,artists(name),album(name,images)))`
       : `https://api.spotify.com/v1/albums/${encodeURIComponent(id)}`;
 
   const resp = await fetch(endpoint, { headers: { Authorization: `Bearer ${token}` } });
@@ -479,6 +480,7 @@ async function unpackSpotifyCollectionWithToken(
         id?: string;
         uri?: string;
         name?: string;
+        explicit?: boolean;
         duration_ms?: number;
         preview_url?: string | null;
         external_urls?: { spotify?: string };
@@ -488,6 +490,7 @@ async function unpackSpotifyCollectionWithToken(
           id?: string;
           uri?: string;
           name?: string;
+          explicit?: boolean;
           duration_ms?: number;
           preview_url?: string | null;
           external_urls?: { spotify?: string };
@@ -498,10 +501,11 @@ async function unpackSpotifyCollectionWithToken(
     };
   };
 
+  // Spotify Design Guidelines: never show more than 20 items in a content set
   const rawItems = (data.tracks?.items ?? [])
     .map((entry) => (kind === 'playlist' ? entry.track : entry))
     .filter((t): t is NonNullable<typeof t> => Boolean(t && t.name))
-    .slice(0, 30);
+    .slice(0, 20);
 
   if (rawItems.length === 0) return null;
   const fallbackArt = data.images?.[0]?.url || '';
@@ -520,6 +524,7 @@ async function unpackSpotifyCollectionWithToken(
 
     return {
       id: `sp-${item.id || idx}-${Date.now().toString(36)}`,
+      spotifyId: item.id,
       title,
       artist,
       album: item.album?.name || data.name || '',
@@ -529,6 +534,8 @@ async function unpackSpotifyCollectionWithToken(
       audioUrl,
       externalUrl: item.external_urls?.spotify || '',
       spotifyUri: item.uri,
+      explicit: Boolean(item.explicit),
+      mediaType: 'track' as const,
       requestedBy,
     };
   });
@@ -1225,7 +1232,10 @@ interface SpotifyTokens {
 interface UserSession {
   id: string;
   createdAt: number;
-  spotify?: SpotifyTokens;
+  providers: {
+    spotify?: SpotifyTokens;
+    soundcloud?: SpotifyTokens;
+  };
 }
 
 interface PendingAuthState {
@@ -1251,6 +1261,99 @@ const sessions = new Map<string, UserSession>();
 const oauthStates = new Map<string, PendingAuthState>();
 const pendingExchanges = new Map<string, PendingExchange>();
 const completedStateAuths = new Map<string, CompletedStateAuth>();
+const spotifyAudioFeaturesCache = new Map<
+  string,
+  { tempo: number; energy: number; danceability: number; valence: number } | null
+>();
+
+const SESSION_COOKIE_NAME = 'wmp_oauth_session';
+const SESSION_COOKIE_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
+
+function getSessionEncryptionKey(): Buffer {
+  const seed =
+    process.env.SESSION_SECRET?.trim() ||
+    process.env.SPOTIFY_CLIENT_SECRET?.trim() ||
+    process.env.SPOTIFY_CLIENT_ID?.trim() ||
+    process.env.DISCORD_CLIENT_SECRET?.trim() ||
+    'wmp-visualizer-persistent-session-key-v1';
+  return crypto.createHash('sha256').update(`wmp-session-aes:${seed}`, 'utf8').digest();
+}
+
+function sealUserSession(session: UserSession): string {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', getSessionEncryptionKey(), iv);
+  const payload = JSON.stringify({
+    id: session.id,
+    createdAt: session.createdAt,
+    providers: session.providers,
+  });
+  const encrypted = Buffer.concat([cipher.update(payload, 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `v1.${iv.toString('base64url')}.${tag.toString('base64url')}.${encrypted.toString('base64url')}`;
+}
+
+function unsealUserSession(sealed: string): UserSession | null {
+  if (!sealed.startsWith('v1.')) return null;
+  const parts = sealed.split('.');
+  if (parts.length !== 4) return null;
+  try {
+    const iv = Buffer.from(parts[1], 'base64url');
+    const tag = Buffer.from(parts[2], 'base64url');
+    const ciphertext = Buffer.from(parts[3], 'base64url');
+    if (iv.length !== 12 || tag.length !== 16) return null;
+    const decipher = crypto.createDecipheriv('aes-256-gcm', getSessionEncryptionKey(), iv);
+    decipher.setAuthTag(tag);
+    const decrypted = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8');
+    const parsed = JSON.parse(decrypted) as Partial<UserSession>;
+    if (!parsed || typeof parsed.id !== 'string' || !parsed.providers || typeof parsed.providers !== 'object') {
+      return null;
+    }
+    return {
+      id: parsed.id,
+      createdAt: typeof parsed.createdAt === 'number' ? parsed.createdAt : Date.now(),
+      providers: parsed.providers,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function readCookieValue(req: Request, name: string): string | null {
+  const raw = req.headers.cookie;
+  if (!raw) return null;
+  for (const part of raw.split(';')) {
+    const eq = part.indexOf('=');
+    if (eq === -1) continue;
+    const k = part.slice(0, eq).trim();
+    if (k === name) {
+      try {
+        return decodeURIComponent(part.slice(eq + 1).trim());
+      } catch {
+        return part.slice(eq + 1).trim();
+      }
+    }
+  }
+  return null;
+}
+
+function setSessionCookie(res: Response, sealedToken: string): void {
+  res.cookie(SESSION_COOKIE_NAME, sealedToken, {
+    httpOnly: true,
+    secure: true,
+    sameSite: 'none',
+    path: '/',
+    maxAge: SESSION_COOKIE_MAX_AGE_MS,
+  });
+}
+
+function clearSessionCookie(res: Response): void {
+  res.clearCookie(SESSION_COOKIE_NAME, {
+    httpOnly: true,
+    secure: true,
+    sameSite: 'none',
+    path: '/',
+  });
+}
 
 function getAppBaseUrl(req?: Request): string {
   const configured = process.env.APP_URL?.trim();
@@ -1314,24 +1417,60 @@ function cleanupExpiredMaps(): void {
 
 setInterval(cleanupExpiredMaps, 5 * 60 * 1000).unref();
 
+function resolveSessionFromRawToken(rawToken: string | null | undefined): UserSession | null {
+  if (!rawToken) return null;
+  const trimmed = rawToken.trim();
+  if (!trimmed) return null;
+
+  const direct = sessions.get(trimmed);
+  if (direct) return direct;
+
+  if (trimmed.startsWith('v1.')) {
+    const unsealed = unsealUserSession(trimmed);
+    if (!unsealed) return null;
+    const existing = sessions.get(unsealed.id);
+    if (existing) {
+      // Merge any providers present in the sealed token that aren't in memory yet
+      if (unsealed.providers.spotify && !existing.providers.spotify) {
+        existing.providers.spotify = unsealed.providers.spotify;
+      }
+      if (unsealed.providers.soundcloud && !existing.providers.soundcloud) {
+        existing.providers.soundcloud = unsealed.providers.soundcloud;
+      }
+      return existing;
+    }
+    if (sessions.size >= 5000) {
+      const oldestKey = sessions.keys().next().value;
+      if (oldestKey) sessions.delete(oldestKey);
+    }
+    sessions.set(unsealed.id, unsealed);
+    return unsealed;
+  }
+
+  return null;
+}
+
 function getSessionFromRequest(req: Request): UserSession | null {
   const authHeader = req.headers.authorization;
-  if (!authHeader || !authHeader.startsWith('Bearer ')) {
-    return null;
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    const fromHeader = resolveSessionFromRawToken(authHeader.slice(7));
+    if (fromHeader) return fromHeader;
   }
-  const token = authHeader.slice(7).trim();
-  if (!token) return null;
-  return sessions.get(token) ?? null;
+  const fromCookie = resolveSessionFromRawToken(readCookieValue(req, SESSION_COOKIE_NAME));
+  if (fromCookie) return fromCookie;
+  return null;
 }
 
 function createOrGetSession(existingToken?: string): UserSession {
-  if (existingToken && sessions.has(existingToken)) {
-    return sessions.get(existingToken)!;
+  const existing = resolveSessionFromRawToken(existingToken);
+  if (existing) {
+    return existing;
   }
   const id = crypto.randomBytes(32).toString('hex');
   const session: UserSession = {
     id,
     createdAt: Date.now(),
+    providers: {},
   };
   sessions.set(id, session);
   return session;
@@ -1417,7 +1556,7 @@ function renderPopupResultHtml(payload: {
 const SPOTIFY_AUTHORIZE_URL = 'https://accounts.spotify.com/authorize';
 const SPOTIFY_TOKEN_URL = 'https://accounts.spotify.com/api/token';
 const SPOTIFY_SCOPES =
-  'streaming user-read-email user-read-currently-playing user-read-playback-state user-modify-playback-state user-read-private playlist-read-private playlist-read-collaborative';
+  'streaming user-read-email user-read-currently-playing user-read-playback-state user-modify-playback-state user-read-private user-library-read user-library-modify playlist-read-private playlist-read-collaborative';
 const SPOTIFY_EXPIRY_MARGIN_MS = 60_000;
 
 function generatePkcePair(): { verifier: string; challenge: string } {
@@ -1457,12 +1596,17 @@ async function refreshSpotifyToken(tokens: SpotifyTokens): Promise<SpotifyTokens
   return tokens;
 }
 
-async function getValidSpotifyToken(session: UserSession): Promise<string | null> {
-  const tokens = session.spotify;
+async function getValidSpotifyToken(session: UserSession, res?: Response): Promise<string | null> {
+  const tokens = session.providers.spotify;
   if (!tokens) return null;
   if (Date.now() >= tokens.expiresAt) {
     const refreshed = await refreshSpotifyToken(tokens);
     if (!refreshed) return null;
+    if (res) {
+      const updatedSeal = sealUserSession(session);
+      setSessionCookie(res, updatedSeal);
+      res.setHeader('X-WMP-Session', updatedSeal);
+    }
   }
   return tokens.accessToken;
 }
@@ -1502,15 +1646,33 @@ async function getSpotifyAppAccessToken(): Promise<string | null> {
 
 // --- Spotify Status, OAuth, Search, Playlists & Playback ---
 
-app.get('/api/platforms/status', (req: Request, res: Response) => {
+app.get('/api/platforms/status', async (req: Request, res: Response) => {
   const session = getSessionFromRequest(req);
   const spotifyConfigured = Boolean(process.env.SPOTIFY_CLIENT_ID?.trim());
 
+  // Proactively validate & silently refresh Spotify token if near expiry so status stays accurate
+  let spotifyConnected = false;
+  if (session?.providers.spotify) {
+    const validToken = await getValidSpotifyToken(session, res);
+    if (validToken) {
+      spotifyConnected = true;
+    } else {
+      delete session.providers.spotify;
+    }
+  }
+
+  const hasAnyProvider = Boolean(spotifyConnected || session?.providers.soundcloud);
+  const sealedSession = session && hasAnyProvider ? sealUserSession(session) : null;
+  if (sealedSession) {
+    setSessionCookie(res, sealedSession);
+  }
+
   res.json({
+    sessionToken: sealedSession,
     spotify: {
       configured: spotifyConfigured,
-      connected: Boolean(session?.spotify),
-      profile: session?.spotify?.profile ?? null,
+      connected: spotifyConnected,
+      profile: spotifyConnected ? (session?.providers.spotify?.profile ?? null) : null,
       callbackUrl: getSpotifyCallbackUrl(req),
       requiredEnvVars: ['SPOTIFY_CLIENT_ID'],
     },
@@ -1615,7 +1777,7 @@ async function handleSpotifyCallback(req: Request, res: Response): Promise<void>
         // Keep default reason
       }
       completedStateAuths.set(state, { ok: false, error: reason, expiresAt: Date.now() + 2 * 60_000 });
-      res.status(502).send(renderPopupResultHtml({ ok: false, error: reason }));
+      res.status(400).send(renderPopupResultHtml({ ok: false, error: reason }));
       return;
     }
 
@@ -1650,17 +1812,20 @@ async function handleSpotifyCallback(req: Request, res: Response): Promise<void>
     }
 
     const session = createOrGetSession(pending.sessionId);
-    session.spotify = {
+    session.providers.spotify = {
       accessToken: tokenData.access_token,
       refreshToken: tokenData.refresh_token,
       expiresAt: Date.now() + (tokenData.expires_in ?? 3600) * 1000 - SPOTIFY_EXPIRY_MARGIN_MS,
       profile,
     };
 
+    const sealed = sealUserSession(session);
+    setSessionCookie(res, sealed);
+
     const exchangeId = crypto.randomBytes(24).toString('hex');
     pendingExchanges.set(exchangeId, {
       sessionId: session.id,
-      expiresAt: Date.now() + 45_000,
+      expiresAt: Date.now() + 90_000,
     });
     completedStateAuths.set(state, {
       ok: true,
@@ -1709,10 +1874,13 @@ app.get('/api/auth/spotify/poll', (req: Request, res: Response) => {
     return;
   }
 
+  const sealed = sealUserSession(session);
+  setSessionCookie(res, sealed);
+
   res.json({
     status: 'complete',
-    sessionToken: session.id,
-    profile: session.spotify?.profile ?? null,
+    sessionToken: sealed,
+    profile: session.providers.spotify?.profile ?? null,
   });
 });
 
@@ -1736,19 +1904,30 @@ app.post('/api/auth/session/claim', (req: Request, res: Response) => {
     return;
   }
 
+  const sealed = sealUserSession(session);
+  setSessionCookie(res, sealed);
+
   res.json({
-    sessionToken: session.id,
+    sessionToken: sealed,
     provider: 'spotify',
-    profile: session.spotify?.profile ?? null,
+    profile: session.providers.spotify?.profile ?? null,
   });
 });
 
 app.post('/api/auth/spotify/disconnect', (req: Request, res: Response) => {
   const session = getSessionFromRequest(req);
   if (session) {
-    delete session.spotify;
+    delete session.providers.spotify;
   }
-  res.json({ ok: true });
+  const hasRemaining = Boolean(session?.providers.spotify || session?.providers.soundcloud);
+  if (session && hasRemaining) {
+    const sealed = sealUserSession(session);
+    setSessionCookie(res, sealed);
+    res.json({ ok: true, sessionToken: sealed });
+  } else {
+    clearSessionCookie(res);
+    res.json({ ok: true, sessionToken: null });
+  }
 });
 
 app.get('/api/spotify/now-playing', async (req: Request, res: Response) => {
@@ -1758,14 +1937,14 @@ app.get('/api/spotify/now-playing', async (req: Request, res: Response) => {
     return;
   }
 
-  const token = await getValidSpotifyToken(session);
+  const token = await getValidSpotifyToken(session, res);
   if (!token) {
     res.status(401).json({ error: 'Spotify session expired.' });
     return;
   }
 
   try {
-    const resp = await fetch('https://api.spotify.com/v1/me/player', {
+    const resp = await fetch('https://api.spotify.com/v1/me/player?additional_types=track,episode', {
       headers: { Authorization: `Bearer ${token}` },
     });
 
@@ -1782,15 +1961,34 @@ app.get('/api/spotify/now-playing', async (req: Request, res: Response) => {
     const playback = (await resp.json()) as {
       is_playing: boolean;
       progress_ms?: number;
-      device?: { name: string };
+      currently_playing_type?: string;
+      device?: { name: string; volume_percent?: number };
+      actions?: {
+        disallows?: {
+          seeking?: boolean;
+          skipping_prev?: boolean;
+          skipping_next?: boolean;
+          toggling_shuffle?: boolean;
+          toggling_repeat_context?: boolean;
+          toggling_repeat_track?: boolean;
+          pausing?: boolean;
+          resuming?: boolean;
+        };
+      };
       item?: {
         id: string;
+        uri?: string;
+        type?: 'track' | 'episode';
         name: string;
+        explicit?: boolean;
         duration_ms: number;
         preview_url?: string | null;
+        audio_preview_url?: string | null;
         external_urls?: { spotify?: string };
         artists?: Array<{ name: string }>;
         album?: { name: string; images?: Array<{ url: string }> };
+        show?: { name: string; publisher?: string; images?: Array<{ url: string }> };
+        images?: Array<{ url: string }>;
       };
     };
 
@@ -1799,46 +1997,86 @@ app.get('/api/spotify/now-playing', async (req: Request, res: Response) => {
       return;
     }
 
+    const isEpisode =
+      playback.item.type === 'episode' ||
+      playback.currently_playing_type === 'episode' ||
+      Boolean(playback.item.uri?.startsWith('spotify:episode:'));
+
     let audioFeatures: { tempo: number; energy: number; danceability: number; valence: number } | null = null;
-    try {
-      const featResp = await fetch(
-        `https://api.spotify.com/v1/audio-features/${encodeURIComponent(playback.item.id)}`,
-        { headers: { Authorization: `Bearer ${token}` } },
-      );
-      if (featResp.ok) {
-        const feat = (await featResp.json()) as {
-          tempo?: number;
-          energy?: number;
-          danceability?: number;
-          valence?: number;
-        };
-        if (typeof feat.tempo === 'number') {
-          audioFeatures = {
-            tempo: feat.tempo,
-            energy: feat.energy ?? 0.65,
-            danceability: feat.danceability ?? 0.6,
-            valence: feat.valence ?? 0.5,
-          };
+    if (!isEpisode) {
+      if (spotifyAudioFeaturesCache.has(playback.item.id)) {
+        audioFeatures = spotifyAudioFeaturesCache.get(playback.item.id) ?? null;
+      } else {
+        try {
+          const featResp = await fetch(
+            `https://api.spotify.com/v1/audio-features/${encodeURIComponent(playback.item.id)}`,
+            { headers: { Authorization: `Bearer ${token}` } },
+          );
+          if (featResp.ok) {
+            const feat = (await featResp.json()) as {
+              tempo?: number;
+              energy?: number;
+              danceability?: number;
+              valence?: number;
+            };
+            if (typeof feat.tempo === 'number') {
+              audioFeatures = {
+                tempo: feat.tempo,
+                energy: feat.energy ?? 0.65,
+                danceability: feat.danceability ?? 0.6,
+                valence: feat.valence ?? 0.5,
+              };
+            }
+          }
+        } catch {
+          // Audio features are optional
         }
+        if (spotifyAudioFeaturesCache.size >= 500) {
+          const oldest = spotifyAudioFeaturesCache.keys().next().value;
+          if (oldest) spotifyAudioFeaturesCache.delete(oldest);
+        }
+        spotifyAudioFeaturesCache.set(playback.item.id, audioFeatures);
       }
-    } catch {
-      // Audio features are optional
     }
+
+    const disallows = playback.actions?.disallows ?? {};
+    const restrictions = {
+      seeking: Boolean(disallows.seeking),
+      skippingPrev: Boolean(disallows.skipping_prev),
+      skippingNext: Boolean(disallows.skipping_next),
+      togglingShuffle: Boolean(disallows.toggling_shuffle),
+      togglingRepeat: Boolean(disallows.toggling_repeat_context || disallows.toggling_repeat_track),
+      pausing: Boolean(disallows.pausing),
+      resuming: Boolean(disallows.resuming),
+    };
+
+    const showName = playback.item.show?.name || '';
+    const artistLabel = isEpisode
+      ? showName || playback.item.show?.publisher || 'Podcast'
+      : playback.item.artists?.map((a) => a.name).join(', ') || 'Unknown Artist';
+    const artworkUrl = isEpisode
+      ? playback.item.images?.[0]?.url || playback.item.show?.images?.[0]?.url || ''
+      : playback.item.album?.images?.[0]?.url || '';
 
     res.json({
       active: true,
       isPlaying: playback.is_playing,
       progressMs: playback.progress_ms ?? 0,
       deviceName: playback.device?.name ?? 'Spotify Device',
+      restrictions,
       track: {
         id: playback.item.id,
+        uri: playback.item.uri,
         title: playback.item.name,
-        artist: playback.item.artists?.map((a) => a.name).join(', ') || 'Unknown Artist',
-        album: playback.item.album?.name || '',
+        artist: artistLabel,
+        album: isEpisode ? showName : playback.item.album?.name || '',
+        showName: isEpisode ? showName : undefined,
+        mediaType: isEpisode ? 'episode' : 'track',
+        explicit: Boolean(playback.item.explicit),
         durationMs: playback.item.duration_ms,
-        artworkUrl: playback.item.album?.images?.[0]?.url || '',
-        previewUrl: playback.item.preview_url || null,
-        externalUrl: playback.item.external_urls?.spotify || '',
+        artworkUrl,
+        previewUrl: playback.item.preview_url || playback.item.audio_preview_url || null,
+        externalUrl: playback.item.external_urls?.spotify || 'https://open.spotify.com',
       },
       audioFeatures,
     });
@@ -1847,6 +2085,9 @@ app.get('/api/spotify/now-playing', async (req: Request, res: Response) => {
   }
 });
 
+const SPOTIFY_PREMIUM_UPGRADE_MSG =
+  'Spotify Premium lets you play any track, podcast episode or audiobook, ad-free and with better audio quality. Go to spotify.com/premium to try it for free.';
+
 app.post('/api/spotify/control', async (req: Request, res: Response) => {
   const session = getSessionFromRequest(req);
   if (!session) {
@@ -1854,13 +2095,41 @@ app.post('/api/spotify/control', async (req: Request, res: Response) => {
     return;
   }
 
-  const token = await getValidSpotifyToken(session);
+  const token = await getValidSpotifyToken(session, res);
   if (!token) {
     res.status(401).json({ error: 'Spotify session expired.' });
     return;
   }
 
   const action = typeof req.body?.action === 'string' ? req.body.action : '';
+
+  if (action === 'seek') {
+    const positionMs = Number(req.body?.positionMs);
+    if (!Number.isFinite(positionMs) || positionMs < 0) {
+      res.status(400).json({ error: 'Invalid seek position.' });
+      return;
+    }
+    try {
+      const resp = await fetch(
+        `https://api.spotify.com/v1/me/player/seek?position_ms=${Math.max(0, Math.round(positionMs))}`,
+        {
+          method: 'PUT',
+          headers: { Authorization: `Bearer ${token}` },
+        },
+      );
+      if (!resp.ok && resp.status !== 204) {
+        res.status(resp.status).json({
+          error: resp.status === 403 ? SPOTIFY_PREMIUM_UPGRADE_MSG : 'Could not seek playback.',
+        });
+        return;
+      }
+      res.json({ ok: true });
+    } catch {
+      res.status(502).json({ error: 'Failed to send seek command to Spotify.' });
+    }
+    return;
+  }
+
   const allowed: Record<string, { method: 'PUT' | 'POST'; path: string }> = {
     play: { method: 'PUT', path: 'play' },
     pause: { method: 'PUT', path: 'pause' },
@@ -1881,7 +2150,7 @@ app.post('/api/spotify/control', async (req: Request, res: Response) => {
     });
     if (!resp.ok && resp.status !== 204) {
       res.status(resp.status).json({
-        error: resp.status === 403 ? 'Spotify Premium is required for remote playback controls.' : 'Control command failed.',
+        error: resp.status === 403 ? SPOTIFY_PREMIUM_UPGRADE_MSG : 'Control command failed.',
       });
       return;
     }
@@ -1891,13 +2160,85 @@ app.post('/api/spotify/control', async (req: Request, res: Response) => {
   }
 });
 
+// Direct Spotify Like / Unlike signaling (never stores liked tracks on partner servers)
+app.get('/api/spotify/like', async (req: Request, res: Response) => {
+  const session = getSessionFromRequest(req);
+  if (!session) {
+    res.status(401).json({ error: 'Not connected to Spotify.' });
+    return;
+  }
+  const token = await getValidSpotifyToken(session, res);
+  if (!token) {
+    res.status(401).json({ error: 'Spotify session expired.' });
+    return;
+  }
+  const id = typeof req.query.id === 'string' ? req.query.id.trim() : '';
+  const type = req.query.type === 'episode' ? 'episodes' : 'tracks';
+  if (!/^[A-Za-z0-9]{10,40}$/.test(id)) {
+    res.status(400).json({ error: 'Invalid Spotify item ID.' });
+    return;
+  }
+  try {
+    const resp = await fetch(`https://api.spotify.com/v1/me/${type}/contains?ids=${encodeURIComponent(id)}`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!resp.ok) {
+      res.json({ liked: false, supported: false });
+      return;
+    }
+    const arr = (await resp.json()) as boolean[];
+    res.json({ liked: Boolean(arr?.[0]), supported: true });
+  } catch {
+    res.json({ liked: false, supported: false });
+  }
+});
+
+app.post('/api/spotify/like', async (req: Request, res: Response) => {
+  const session = getSessionFromRequest(req);
+  if (!session) {
+    res.status(401).json({ error: 'Not connected to Spotify.' });
+    return;
+  }
+  const token = await getValidSpotifyToken(session, res);
+  if (!token) {
+    res.status(401).json({ error: 'Spotify session expired.' });
+    return;
+  }
+  const id = typeof req.body?.id === 'string' ? req.body.id.trim() : '';
+  const like = Boolean(req.body?.like);
+  const type = req.body?.type === 'episode' ? 'episodes' : 'tracks';
+  if (!/^[A-Za-z0-9]{10,40}$/.test(id)) {
+    res.status(400).json({ error: 'Invalid Spotify item ID.' });
+    return;
+  }
+  try {
+    const resp = await fetch(`https://api.spotify.com/v1/me/${type}?ids=${encodeURIComponent(id)}`, {
+      method: like ? 'PUT' : 'DELETE',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!resp.ok && resp.status !== 204) {
+      res.status(resp.status).json({
+        error:
+          resp.status === 403
+            ? 'Reconnect Spotify to grant library permission for liking tracks.'
+            : 'Could not update your Spotify library right now.',
+      });
+      return;
+    }
+    res.json({ ok: true, liked: like });
+  } catch {
+    res.status(502).json({ error: 'Failed to reach Spotify library API.' });
+  }
+});
+
+// Spotify Web Playback SDK token + Playlist Import + Full-Track Playback
 app.get('/api/spotify/sdk-token', async (req: Request, res: Response) => {
   const session = getSessionFromRequest(req);
   if (!session) {
     res.status(401).json({ error: 'Not connected to Spotify.' });
     return;
   }
-  const token = await getValidSpotifyToken(session);
+  const token = await getValidSpotifyToken(session, res);
   if (!token) {
     res.status(401).json({ error: 'Spotify session expired.' });
     return;
@@ -1913,7 +2254,7 @@ app.get('/api/spotify/search', async (req: Request, res: Response) => {
   }
 
   const session = getSessionFromRequest(req);
-  let token = session ? await getValidSpotifyToken(session) : null;
+  let token = session ? await getValidSpotifyToken(session, res) : null;
   if (!token) {
     token = await getSpotifyAppAccessToken();
   }
@@ -1942,6 +2283,7 @@ app.get('/api/spotify/search', async (req: Request, res: Response) => {
           id: string;
           name: string;
           uri: string;
+          explicit?: boolean;
           duration_ms?: number;
           preview_url?: string | null;
           external_urls?: { spotify?: string };
@@ -1954,20 +2296,23 @@ app.get('/api/spotify/search', async (req: Request, res: Response) => {
       };
     };
 
-    const tracks = (data.tracks?.items ?? []).map((item) => {
+    const tracks = (data.tracks?.items ?? []).slice(0, 20).map((item) => {
       const previewUrl = typeof item.preview_url === 'string' && item.preview_url.startsWith('https://p.scdn.co/')
         ? item.preview_url
         : null;
       return {
         id: `spotify-${item.id}`,
+        spotifyId: item.id,
         title: item.name || 'Untitled Track',
         artist: (item.artists ?? []).map((a) => a.name).filter(Boolean).join(', ') || 'Spotify',
         album: item.album?.name || '',
         durationSec: Math.max(1, Math.round((item.duration_ms ?? 180_000) / 1000)),
         artworkUrl: item.album?.images?.[1]?.url || item.album?.images?.[0]?.url || '',
         audioUrl: previewUrl ? `/api/audio-proxy?url=${encodeURIComponent(previewUrl)}` : undefined,
-        externalUrl: item.external_urls?.spotify || '',
+        externalUrl: item.external_urls?.spotify || 'https://open.spotify.com',
         spotifyUri: item.uri,
+        explicit: Boolean(item.explicit),
+        mediaType: 'track' as const,
         platform: 'spotify' as const,
       };
     });
@@ -1984,14 +2329,15 @@ app.get('/api/spotify/playlists', async (req: Request, res: Response) => {
     res.status(401).json({ error: 'Not connected to Spotify.' });
     return;
   }
-  const token = await getValidSpotifyToken(session);
+  const token = await getValidSpotifyToken(session, res);
   if (!token) {
     res.status(401).json({ error: 'Spotify session expired.' });
     return;
   }
 
   try {
-    const resp = await fetch('https://api.spotify.com/v1/me/playlists?limit=30', {
+    // Spotify Design Guidelines: never display more than 20 items in a content set
+    const resp = await fetch('https://api.spotify.com/v1/me/playlists?limit=20', {
       headers: { Authorization: `Bearer ${token}` },
     });
     if (!resp.ok) {
@@ -2010,13 +2356,13 @@ app.get('/api/spotify/playlists', async (req: Request, res: Response) => {
       }>;
     };
     res.json({
-      playlists: (data.items ?? []).map((p) => ({
+      playlists: (data.items ?? []).slice(0, 20).map((p) => ({
         id: p.id,
         name: p.name || 'Untitled Playlist',
         trackCount: p.tracks?.total ?? 0,
         artworkUrl: p.images?.[0]?.url || '',
         owner: p.owner?.display_name || 'Spotify',
-        externalUrl: p.external_urls?.spotify || '',
+        externalUrl: p.external_urls?.spotify || 'https://open.spotify.com',
         uri: p.uri,
       })),
     });
@@ -2031,7 +2377,7 @@ app.get('/api/spotify/playlists/:playlistId/tracks', async (req: Request, res: R
     res.status(401).json({ error: 'Not connected to Spotify.' });
     return;
   }
-  const token = await getValidSpotifyToken(session);
+  const token = await getValidSpotifyToken(session, res);
   if (!token) {
     res.status(401).json({ error: 'Spotify session expired.' });
     return;
@@ -2064,7 +2410,7 @@ app.post('/api/spotify/play-uri', async (req: Request, res: Response) => {
     res.status(401).json({ error: 'Not connected to Spotify.' });
     return;
   }
-  const token = await getValidSpotifyToken(session);
+  const token = await getValidSpotifyToken(session, res);
   if (!token) {
     res.status(401).json({ error: 'Spotify session expired.' });
     return;
@@ -2096,7 +2442,7 @@ app.post('/api/spotify/play-uri', async (req: Request, res: Response) => {
       res.status(resp.status).json({
         error:
           resp.status === 403
-            ? 'Spotify Premium is required to play full tracks via the Spotify Web Player.'
+            ? SPOTIFY_PREMIUM_UPGRADE_MSG
             : resp.status === 404
               ? 'Spotify Web Player device is not active yet. Open Spotify or refresh your connection.'
               : 'Could not start Spotify playback.',
@@ -2274,7 +2620,7 @@ app.post('/api/resolve-link', async (req: Request, res: Response) => {
 
   const host = parsed.hostname.toLowerCase();
   const session = getSessionFromRequest(req);
-  const spotifyToken = session ? await getValidSpotifyToken(session) : null;
+  const spotifyToken = session ? await getValidSpotifyToken(session, res) : null;
 
   try {
     // 1. Spotify (single track OR full playlist / album unpacking)
@@ -3010,7 +3356,26 @@ async function startServer(): Promise<void> {
   attachRoomWebSocketServer(httpServer);
 
   const distPath = path.resolve(__dirname, 'dist');
+  const publicDiscoveryPath = path.resolve(__dirname, 'public', 'discovery');
+  const distDiscoveryPath = path.join(distPath, 'discovery');
   const isProd = process.env.NODE_ENV === 'production';
+
+  // Always serve Discord Discovery media assets directly with public cross-origin headers
+  const discoveryStaticOptions = {
+    maxAge: '7d',
+    setHeaders: (res: express.Response) => {
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    },
+  };
+  app.use(
+    '/discovery',
+    express.static(isProd ? distDiscoveryPath : publicDiscoveryPath, discoveryStaticOptions),
+    express.static(publicDiscoveryPath, discoveryStaticOptions),
+    (_req, res) => {
+      res.status(404).end();
+    },
+  );
 
   if (!isProd) {
     const { createServer: createViteServer } = await import('vite');

@@ -255,7 +255,7 @@ export class PulseAudioEngine {
       }
       this.liveStream = null;
     }
-    if (this.inputKind === 'tab-capture' || this.inputKind === 'mic-capture') {
+    if (this.inputKind === 'tab-capture') {
       this.isPlaying = false;
     }
   }
@@ -303,7 +303,7 @@ export class PulseAudioEngine {
         stream.getTracks().forEach((t) => t.stop());
         return {
           ok: false,
-          error: 'No audio track shared. Select a browser tab playing music and enable "Also share tab audio".',
+          error: 'No audio track shared. Select a browser tab or screen playing music and enable "Share audio".',
         };
       }
 
@@ -325,13 +325,14 @@ export class PulseAudioEngine {
         this.onLiveCaptureEnded?.();
       });
 
+      this.spotifySyncParams.active = false;
       this.inputKind = 'tab-capture';
       this.isPlaying = true;
-      return { ok: true, label: audioTracks[0].label || 'Live Browser Tab Audio' };
+      return { ok: true, label: audioTracks[0].label || 'Live System / Tab Audio' };
     } catch (err) {
       const name = err instanceof Error ? err.name : '';
       const msg = err instanceof Error ? err.message : 'Capture cancelled.';
-      if (name === 'NotAllowedError' || msg.includes('Permission') || msg.includes('display-capture')) {
+      if (name === 'NotAllowedError' || msg.includes('Permission') || msg.toLowerCase().includes('display-capture')) {
         return {
           ok: false,
           error: 'Tab/screen audio capture was cancelled or blocked here (Discord Activities restrict screen capture — use the Music drawer to play directly).',
@@ -430,7 +431,7 @@ export class PulseAudioEngine {
   }
 
   public setSpotifySyncPulse(active: boolean, bpm = 120, energy = 0.72, danceability = 0.68): void {
-    if (active && this.inputKind !== 'tab-capture' && this.inputKind !== 'mic-capture') {
+    if (active && this.inputKind !== 'tab-capture') {
       this.stopSynth();
       if (this.audioEl) this.audioEl.pause();
       this.inputKind = 'spotify-sync';
@@ -462,7 +463,7 @@ export class PulseAudioEngine {
   }
 
   public async togglePlayPause(): Promise<boolean> {
-    if (this.inputKind === 'tab-capture' || this.inputKind === 'mic-capture') {
+    if (this.inputKind === 'tab-capture') {
       return this.isPlaying;
     }
     if (this.inputKind === 'file-or-stream' && this.audioEl) {
@@ -662,46 +663,43 @@ export class PulseAudioEngine {
     const beatPos = nowSec * (bpm / 60);
     const beatInBar = beatPos % 4;
     const barIndex = Math.floor(beatPos / 4);
-    const phrasePhase = (beatPos / 16) % 1; // 4-bar musical phrase
-    const sectionCycle = Math.floor(barIndex / 8) % 4; // 0: groove, 1: build, 2: drop, 3: atmospheric bridge
+    const phrasePhase = (beatPos / 16) % 1;
+    const sectionCycle = Math.floor(barIndex / 8) % 4;
 
-    // Section energy envelope (creates genuine verse -> build -> drop -> breakdown contrast)
     const sectionMult =
       sectionCycle === 2
-        ? 1.18
+        ? 1.16
         : sectionCycle === 1
-          ? 0.85 + phrasePhase * 0.35
+          ? 0.86 + phrasePhase * 0.32
           : sectionCycle === 3
-            ? 0.62 + Math.sin(phrasePhase * Math.PI) * 0.25
+            ? 0.64 + Math.sin(phrasePhase * Math.PI) * 0.24
             : 0.94;
 
+    // Distinctly timed Bass (beats 1 & 3 / 4-on-floor), Mids (beats 2 & 4 off-phase), and Treble (syncopated 8th/16th off-beats)
+    // so Bass, Mids, and Treble fire consecutively rather than on the exact same millisecond!
     const kickPhase = beatPos % 1;
-    const kick = Math.pow(1 - kickPhase, 3.6) * (sectionCycle === 3 && Math.floor(beatInBar) % 2 === 1 ? 0.35 : 1);
+    const kick = Math.pow(1 - kickPhase, 4.0) * (sectionCycle === 3 && Math.floor(beatInBar) % 2 === 1 ? 0.35 : 1);
 
-    // Snare / clap on beats 2 and 4 (+ double snare roll at end of build bar)
-    const snareDist = Math.min(Math.abs(beatInBar - 1), Math.abs(beatInBar - 3));
-    const buildRoll = sectionCycle === 1 && phrasePhase > 0.78 ? Math.pow(1 - ((beatPos * 4) % 1), 2.5) * 0.75 : 0;
-    const snare = (snareDist < 0.38 ? Math.pow(1 - snareDist / 0.38, 3.0) : 0) * 0.9 + buildRoll;
+    const midPhase = (beatPos + 0.5) % 2;
+    const midHit = midPhase < 0.42 ? Math.pow(1 - midPhase / 0.42, 3.2) : 0;
 
-    // Syncopated 16th-note hi-hats + sparkling melody harmonics
-    const hatPhase = (beatPos * 4) % 1;
-    const hatAccent = Math.floor(beatPos * 4) % 4 === 2 ? 1.0 : 0.45;
-    const hat = Math.pow(1 - hatPhase, 4.0) * hatAccent * danceBase;
+    const hatPhase = (beatPos * 2 + 0.35) % 1;
+    const hat = Math.pow(1 - hatPhase, 4.2) * danceBase;
 
-    const melodyFreqCenter = 0.14 + 0.12 * (0.5 + 0.5 * Math.sin(nowSec * 0.7 + Math.floor(beatPos * 0.5) * 0.9));
-    const energy = Math.min(1.25, energyBase * sectionMult);
-    const pulse = Math.min(1, kick * energy * 0.92 + snare * 0.38);
+    const melodyFreqCenter = 0.16 + 0.1 * (0.5 + 0.5 * Math.sin(nowSec * 0.72 + Math.floor(beatPos * 0.5) * 0.85));
+    const energy = Math.min(1.22, energyBase * sectionMult);
+    const pulse = Math.min(1, kick * energy * 0.92 + midHit * 0.32);
 
     for (let i = 0; i < this.freqData.length; i++) {
       const norm = i / this.freqData.length;
-      const subBass = Math.exp(-norm * 14) * (92 + kick * 145 * sectionMult);
+      const subBass = Math.exp(-norm * 14) * (84 + kick * 165 * sectionMult);
       const midBody =
-        Math.exp(-Math.pow((norm - melodyFreqCenter) * 9, 2)) *
-        (65 + snare * 105 + Math.sin(nowSec * 2.4 + i * 0.14) * 26) *
+        Math.exp(-Math.pow((norm - melodyFreqCenter) * 9.5, 2)) *
+        (60 + midHit * 130 + Math.sin(nowSec * 6.2 + i * 0.19) * 34) *
         energy;
       const airSparkle =
-        Math.exp(-Math.pow((norm - 0.42) * 5.2, 2)) *
-        (36 + hat * 90 + Math.cos(nowSec * 3.6 + i * 0.18) * 20);
+        Math.exp(-Math.pow((norm - 0.44) * 5.4, 2)) *
+        (34 + hat * 124 + Math.cos(nowSec * 11.2 + i * 0.27) * 28);
       this.freqData[i] = Math.max(0, Math.min(255, Math.round(subBass + midBody + airSparkle)));
     }
 
@@ -710,19 +708,19 @@ export class PulseAudioEngine {
     for (let i = 0; i < this.timeData.length; i++) {
       const t = i / this.timeData.length;
       const wave =
-        Math.sin(t * Math.PI * harmonicShift + nowSec * waveMod) * (26 + kick * 46) * sectionMult +
-        Math.sin(t * Math.PI * (harmonicShift * 2 + 1) - nowSec * 3.1) * (12 + snare * 26) +
-        Math.cos(t * Math.PI * 7 + nowSec * 4.2) * (4 + hat * 12);
+        Math.sin(t * Math.PI * harmonicShift + nowSec * waveMod) * (30 + kick * 60) * sectionMult +
+        Math.sin(t * Math.PI * (harmonicShift * 2.5 + 3) - nowSec * 13.2) * (14 + midHit * 40) +
+        Math.cos(t * Math.PI * 29 + nowSec * 18.5) * (6 + hat * 20);
       this.timeData[i] = Math.max(0, Math.min(255, Math.round(128 + wave)));
     }
 
     return {
       freqData: this.freqData,
       timeData: this.timeData,
-      bass: Math.min(1, 0.22 * sectionMult + kick * 0.78 * sectionMult),
-      mid: Math.min(1, 0.24 * sectionMult + snare * 0.58 + Math.abs(Math.sin(nowSec * 2.4)) * 0.22),
-      treble: Math.min(1, 0.16 + hat * 0.68 + Math.abs(Math.cos(nowSec * 4.7)) * 0.16),
-      rms: Math.min(1, 0.25 * sectionMult + pulse * 0.58),
+      bass: Math.min(1, 0.16 * sectionMult + kick * 0.82 * sectionMult),
+      mid: Math.min(1, 0.18 * sectionMult + midHit * 0.72 + Math.abs(Math.sin(nowSec * 2.2)) * 0.14),
+      treble: Math.min(1, 0.12 + hat * 0.76 + Math.abs(Math.cos(nowSec * 4.5)) * 0.12),
+      rms: Math.min(1, 0.22 * sectionMult + pulse * 0.56),
       beat: Math.min(1, pulse),
       sampleRate,
       isSignalActive: true,
@@ -736,6 +734,7 @@ export class PulseAudioEngine {
     this.lastReadMs = nowMs;
     const dtRatio = dtMs / 16.667;
 
+    // Automatic tempo/energy 3-band reactivity when playing Spotify without Live Audio Capture enabled
     if (this.inputKind === 'spotify-sync' && this.spotifySyncParams.active && this.isPlaying) {
       const elapsedSinceSync = this.spotifySyncUpdatedMs > 0 ? (nowMs - this.spotifySyncUpdatedMs) / 1000 : 0;
       const trackSec = this.spotifySyncPosSec + elapsedSinceSync;
@@ -749,8 +748,6 @@ export class PulseAudioEngine {
     }
 
     if (this.analyser && this.isPlaying) {
-      // If browser/Discord iframe autoplay policy holds AudioContext suspended until first click,
-      // emit a dynamic multi-bar BPM-synced frame so the visualizer stays immediately vivid.
       if (this.ctx && this.ctx.state !== 'running') {
         const cfg = SYNTH_CONFIGS[this.synthPreset] ?? SYNTH_CONFIGS['y2k-trance'];
         return this.synthesizeMusicalFrameAtSec(cfg.bpm, 0.86, 0.76, sampleRate, nowMs / 1000);

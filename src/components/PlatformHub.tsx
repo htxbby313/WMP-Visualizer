@@ -1,5 +1,8 @@
 import { useEffect, useId, useState, type FormEvent } from 'react';
 import {
+  Check,
+  ChevronDown,
+  ChevronUp,
   Copy,
   Disc3,
   ExternalLink,
@@ -25,6 +28,13 @@ import type {
   SpotifyPlaylistSummary,
   Track,
 } from '../types/player';
+import {
+  SPOTIFY_HOME_URL,
+  SpotifyActionLink,
+  SpotifyArtwork,
+  SpotifyExplicitBadge,
+  SpotifyFullLogo,
+} from './SpotifyBrand';
 
 interface PlatformHubProps {
   skin: PlayerSkinConfig;
@@ -98,11 +108,23 @@ export function PlatformHub({
   const [spotifySearchResults, setSpotifySearchResults] = useState<Track[]>([]);
   const [searchingSpotifyDir, setSearchingSpotifyDir] = useState(false);
   const [spotifyDirError, setSpotifyDirError] = useState<string | null>(null);
+  const [showDevSetup, setShowDevSetup] = useState(false);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [audioInputs, setAudioInputs] = useState<Array<{ deviceId: string; label: string }>>([]);
   const [selectedInputId, setSelectedInputId] = useState('');
   const [protectVoiceMic, setProtectVoiceMic] = useState(true);
   const inputSelectId = useId();
   const protectCheckboxId = useId();
+
+  const copyText = async (key: string, value: string) => {
+    try {
+      await navigator.clipboard?.writeText(value);
+      setCopiedKey(key);
+      window.setTimeout(() => setCopiedKey((prev) => (prev === key ? null : prev)), 2000);
+    } catch {
+      onNotify('Copy failed — copy the URI manually.');
+    }
+  };
 
   useEffect(() => {
     void audioEngine.listAudioInputs().then(setAudioInputs);
@@ -120,6 +142,7 @@ export function PlatformHub({
       if (sessionToken) headers.Authorization = `Bearer ${sessionToken}`;
       const resp = await fetch('/api/resolve-link', {
         method: 'POST',
+        credentials: 'include',
         headers,
         body: JSON.stringify({ url: trimmed }),
       });
@@ -217,7 +240,10 @@ export function PlatformHub({
     try {
       const headers: Record<string, string> = {};
       if (sessionToken) headers.Authorization = `Bearer ${sessionToken}`;
-      const resp = await fetch(`/api/spotify/search?q=${encodeURIComponent(q)}`, { headers });
+      const resp = await fetch(`/api/spotify/search?q=${encodeURIComponent(q)}`, {
+        credentials: 'include',
+        headers,
+      });
       const data = (await resp.json()) as { tracks?: Track[]; error?: string };
       if (!resp.ok) {
         setSpotifyDirError(data.error || 'Could not search Spotify right now.');
@@ -382,33 +408,53 @@ export function PlatformHub({
 
   return (
     <div className="max-w-4xl mx-auto w-full space-y-5">
-      {/* 1. Spotify Search, Account & Playlists */}
-      <section className={`border ${skin.chassisBorder} ${skin.panelBg} rounded-lg p-5 sm:p-6 space-y-4`}>
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div>
-            <h1 className="font-display text-xl font-bold text-white">Spotify &amp; Audio Sources</h1>
-            <p className="mt-0.5 text-xs text-slate-400">
-              Search the Spotify directory, connect your Spotify account for playlists &amp; full-track playback, or capture live audio.
+      {/* 1. Dedicated Full-Width Spotify Section (Official #191414 Surface, Never Paired With Other Brands) */}
+      <section
+        style={{ fontFamily: "system-ui, -apple-system, 'Helvetica Neue', Helvetica, Arial, sans-serif" }}
+        className="border border-white/15 bg-[#191414] rounded-lg p-5 sm:p-6 space-y-5"
+        aria-label="Spotify integration"
+      >
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="space-y-1">
+            <div className="flex flex-wrap items-center gap-3 -ml-3">
+              <a
+                href={SPOTIFY_HOME_URL}
+                target="_blank"
+                rel="noopener noreferrer"
+                aria-label="Spotify"
+                className="inline-flex items-center"
+              >
+                <SpotifyFullLogo iconHeight={24} color="green" withExclusionZone />
+              </a>
+            </div>
+            <p className="text-xs text-slate-300">
+              Connect your Spotify account to sync your currently playing track, browse up to 20 playlists, or search songs.
             </p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <div className="flex flex-wrap items-center gap-2.5 shrink-0">
             {platformStatus?.spotify.connected ? (
-              <button
-                type="button"
-                onClick={onDisconnectSpotify}
-                className={`min-h-[38px] px-3.5 py-1.5 text-xs font-medium rounded-sm cursor-pointer whitespace-nowrap ${skin.buttonBg} ${skin.buttonText} bevel-btn`}
-              >
-                Disconnect Spotify
-              </button>
+              <>
+                <SpotifyActionLink href={SPOTIFY_HOME_URL} label="OPEN SPOTIFY" variant="button" />
+                <button
+                  type="button"
+                  onClick={onDisconnectSpotify}
+                  className="min-h-[36px] px-3.5 py-1.5 text-xs font-medium rounded-sm border border-white/25 text-white hover:bg-white/10 cursor-pointer whitespace-nowrap"
+                >
+                  Disconnect
+                </button>
+              </>
             ) : (
-              <button
-                type="button"
-                onClick={onConnectSpotify}
-                className={`min-h-[38px] px-3.5 py-1.5 text-xs font-semibold rounded-sm cursor-pointer whitespace-nowrap ${skin.accentBgClass}`}
-              >
-                Connect Spotify
-              </button>
+              <>
+                <SpotifyActionLink label="GET SPOTIFY FREE" variant="button" />
+                <button
+                  type="button"
+                  onClick={onConnectSpotify}
+                  className="min-h-[36px] px-4 py-1.5 text-xs font-bold rounded-sm bg-[#1ED760] hover:brightness-110 text-[#191414] cursor-pointer whitespace-nowrap"
+                >
+                  Connect Spotify
+                </button>
+              </>
             )}
           </div>
         </div>
@@ -422,10 +468,10 @@ export function PlatformHub({
               <button
                 type="button"
                 onClick={() => {
-                  void navigator.clipboard?.writeText(platformStatus.spotify.callbackUrl);
+                  void copyText('spotify-cb-banner', platformStatus.spotify.callbackUrl);
                   onNotify(`Copied Redirect URI: ${platformStatus.spotify.callbackUrl}`);
                 }}
-                className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium rounded-sm cursor-pointer shrink-0 ${skin.buttonBg} ${skin.buttonText} bevel-btn`}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium rounded-sm cursor-pointer shrink-0 border border-white/20 text-white hover:bg-white/10"
               >
                 <Copy className="w-3 h-3" />
                 <span>Copy Redirect URI</span>
@@ -434,7 +480,7 @@ export function PlatformHub({
             <p className="text-[11px] text-slate-300 leading-relaxed">
               Add <code className="text-amber-100">SPOTIFY_CLIENT_ID</code> and{' '}
               <code className="text-amber-100">SPOTIFY_CLIENT_SECRET</code> to <code className="text-amber-100">.env</code>,
-              add <code className="text-emerald-300">{platformStatus.spotify.callbackUrl}</code> as the Redirect URI in your
+              add <code className="text-[#1ED760]">{platformStatus.spotify.callbackUrl}</code> as the Redirect URI in your
               Spotify Developer Dashboard, then restart the server.
             </p>
             <details className="text-[11px] text-slate-400">
@@ -452,37 +498,135 @@ export function PlatformHub({
           </div>
         )}
 
-        {/* Search Spotify Directory */}
-        <div className="pt-4 border-t border-white/10 space-y-3">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+        {/* Connected Spotify Live Now Playing Strip */}
+        {platformStatus?.spotify.connected && (
+          <div className="pt-4 border-t border-white/12 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div className="flex items-center gap-3.5 min-w-0">
+              {spotifyNowPlaying?.track && (
+                <SpotifyArtwork
+                  src={spotifyNowPlaying.track.artworkUrl}
+                  alt={spotifyNowPlaying.track.title}
+                  sizeClass="w-12 h-12"
+                  href={spotifyNowPlaying.track.externalUrl}
+                />
+              )}
+              <div className="min-w-0">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <p
+                    title={spotifyNowPlaying?.track?.title}
+                    className="text-sm font-semibold text-white truncate"
+                  >
+                    {spotifyNowPlaying?.active && spotifyNowPlaying.track
+                      ? spotifyNowPlaying.track.title
+                      : `Connected as ${platformStatus.spotify.profile?.displayName ?? 'Spotify User'}`}
+                  </p>
+                  {spotifyNowPlaying?.track?.explicit && <SpotifyExplicitBadge />}
+                </div>
+                <p
+                  title={spotifyNowPlaying?.track?.artist}
+                  className="text-xs text-slate-300 truncate mt-0.5"
+                >
+                  {spotifyNowPlaying?.active && spotifyNowPlaying.track
+                    ? `${spotifyNowPlaying.track.mediaType === 'episode' ? spotifyNowPlaying.track.showName || spotifyNowPlaying.track.artist : spotifyNowPlaying.track.artist}${spotifyNowPlaying.deviceName ? ` · ${spotifyNowPlaying.deviceName}` : ''}`
+                    : 'Start playing on Spotify (desktop, mobile, or web) and your visualizer follows automatically.'}
+                </p>
+                {spotifyNowPlaying?.active && spotifyNowPlaying.track && (
+                  <div className="mt-1.5">
+                    <SpotifyActionLink
+                      href={spotifyNowPlaying.track.externalUrl}
+                      label="LISTEN ON SPOTIFY"
+                    />
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={onRefreshSpotify}
+                aria-label="Refresh Spotify"
+                className="p-2 rounded-sm border border-white/20 text-white hover:bg-white/10 cursor-pointer"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                disabled={Boolean(spotifyNowPlaying?.restrictions?.skippingPrev)}
+                onClick={() => onSpotifyControl('previous')}
+                aria-label="Spotify previous"
+                title={
+                  spotifyNowPlaying?.restrictions?.skippingPrev
+                    ? 'Previous track is restricted on Spotify Free'
+                    : 'Previous'
+                }
+                className="p-2 rounded-sm border border-white/20 text-white hover:bg-white/10 cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed"
+              >
+                <SkipBack className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => onSpotifyControl(spotifyNowPlaying?.isPlaying ? 'pause' : 'play')}
+                aria-label="Spotify play or pause"
+                className="p-2 rounded-sm border border-white/20 text-white hover:bg-white/10 cursor-pointer"
+              >
+                {spotifyNowPlaying?.isPlaying ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
+              </button>
+              <button
+                type="button"
+                disabled={Boolean(spotifyNowPlaying?.restrictions?.skippingNext)}
+                onClick={() => onSpotifyControl('next')}
+                aria-label="Spotify next"
+                title={
+                  spotifyNowPlaying?.restrictions?.skippingNext
+                    ? 'Next track is restricted on Spotify Free'
+                    : 'Next'
+                }
+                className="p-2 rounded-sm border border-white/20 text-white hover:bg-white/10 cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed"
+              >
+                <SkipForward className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={onSyncSpotifyVisualizer}
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-bold rounded-sm bg-[#1ED760] hover:brightness-110 text-[#191414] cursor-pointer"
+              >
+                <Radio className="w-3.5 h-3.5" />
+                <span>Visualize</span>
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Dedicated Spotify Catalog Search Shelf (Max 20 items + End-of-Shelf OPEN SPOTIFY Link) */}
+        <div className="pt-4 border-t border-white/12 space-y-3">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
             <div>
-              <h2 className="text-xs font-semibold text-white">Search Spotify Directory</h2>
-              <p className="text-[11px] text-slate-400">
-                Find any song on Spotify and play or queue it in the visualizer.
+              <p className="text-sm font-semibold text-white">Search Spotify</p>
+              <p className="text-xs text-slate-400">
+                Find tracks on Spotify to play or queue with full Spotify attribution.
               </p>
             </div>
-            <search className="w-full sm:w-auto">
-              <form onSubmit={handleSpotifyDirectorySearch} className="flex items-center gap-2 w-full sm:w-auto">
-                <div className="relative flex-1 sm:w-72">
-                  <Search className="w-3.5 h-3.5 text-emerald-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                  <input
-                    type="search"
-                    value={spotifySearchQuery}
-                    onChange={(e) => setSpotifySearchQuery(e.target.value)}
-                    placeholder="Search song or artist on Spotify..."
-                    aria-label="Search Spotify directory"
-                    className="w-full pl-8 pr-3 py-1.5 text-xs bg-black/50 border border-white/15 rounded-sm text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-emerald-400/60"
-                  />
-                </div>
-                <button
-                  type="submit"
-                  disabled={searchingSpotifyDir || !spotifySearchQuery.trim()}
-                  className={`min-h-[32px] px-3 py-1.5 text-xs font-semibold rounded-sm cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-50 ${skin.accentBgClass}`}
-                >
-                  {searchingSpotifyDir ? 'Searching...' : 'Search'}
-                </button>
-              </form>
-            </search>
+            <form onSubmit={handleSpotifyDirectorySearch} className="flex items-center gap-2 w-full sm:w-auto">
+              <div className="relative flex-1 sm:w-64">
+                <Search className="w-3.5 h-3.5 text-[#1ED760] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="text"
+                  value={spotifySearchQuery}
+                  onChange={(e) => setSpotifySearchQuery(e.target.value)}
+                  placeholder="Search song or artist on Spotify..."
+                  aria-label="Search Spotify directory"
+                  className="w-full pl-8 pr-3 py-1.5 text-xs bg-black/60 border border-white/20 rounded-sm text-white placeholder:text-slate-400 focus:outline-none focus:border-[#1ED760]"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={searchingSpotifyDir || !spotifySearchQuery.trim()}
+                className="min-h-[32px] px-3.5 py-1.5 text-xs font-bold rounded-sm bg-[#1ED760] hover:brightness-110 text-[#191414] cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-50"
+              >
+                {searchingSpotifyDir ? 'Searching...' : 'Search'}
+              </button>
+            </form>
           </div>
 
           {spotifyDirError && (
@@ -492,153 +636,95 @@ export function PlatformHub({
           )}
 
           {spotifySearchResults.length > 0 && (
-            <div className="divide-y divide-white/8 border border-white/10 rounded-sm bg-black/40 max-h-64 overflow-y-auto retro-scroll">
-              {spotifySearchResults.map((track) => (
-                <div
-                  key={track.id}
-                  className="flex items-center justify-between gap-3 px-3 py-2 hover:bg-white/[0.03]"
-                >
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    {track.artworkUrl ? (
-                      <img
+            <div className="border border-white/12 rounded-sm bg-black/45 overflow-hidden">
+              <div className="divide-y divide-white/8 max-h-72 overflow-y-auto retro-scroll">
+                {spotifySearchResults.slice(0, 20).map((track) => (
+                  <div
+                    key={track.id}
+                    className="flex items-center justify-between gap-3 px-3 py-2.5 hover:bg-white/[0.04]"
+                  >
+                    <div className="flex items-center gap-3 min-w-0 flex-1">
+                      <SpotifyArtwork
                         src={track.artworkUrl}
-                        alt=""
-                        width={36}
-                        height={36}
-                        loading="lazy"
-                        referrerPolicy="no-referrer"
-                        className="w-9 h-9 rounded-xs object-cover shrink-0 bg-slate-900"
+                        alt={track.title}
+                        sizeClass="w-10 h-10"
+                        href={track.externalUrl}
                       />
-                    ) : (
-                      <div className="w-9 h-9 rounded-xs bg-slate-800 flex items-center justify-center shrink-0">
-                        <Disc3 className="w-4 h-4 text-slate-500" />
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <p title={track.title} className="text-xs font-semibold text-white truncate">
+                            {track.title}
+                          </p>
+                          {track.explicit && <SpotifyExplicitBadge />}
+                        </div>
+                        <p
+                          title={`${track.artist}${track.album ? ` — ${track.album}` : ''}`}
+                          className="text-[11px] text-slate-300 truncate mt-0.5"
+                        >
+                          {track.artist}
+                          {track.album ? ` · ${track.album}` : ''}
+                        </p>
                       </div>
-                    )}
-                    <div className="min-w-0">
-                      <p className="text-xs font-medium text-slate-100 truncate">{track.title}</p>
-                      <p className="text-[11px] text-slate-400 truncate">
-                        {track.artist}
-                        {track.album ? ` · ${track.album}` : ''}
-                      </p>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <SpotifyActionLink
+                        href={track.externalUrl}
+                        label="LISTEN ON SPOTIFY"
+                        className="hidden md:inline-flex"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onAddTrackToQueue(track);
+                          onPlayTrack(track);
+                        }}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-bold rounded-sm bg-[#1ED760] hover:brightness-110 text-[#191414] cursor-pointer whitespace-nowrap"
+                      >
+                        <Play className="w-3 h-3 fill-current" />
+                        <span>Play</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onAddTrackToQueue(track);
+                          onNotify(`Added "${track.title}" to playlist.`);
+                        }}
+                        className="px-2.5 py-1.5 text-xs font-medium rounded-sm border border-white/20 text-white hover:bg-white/10 cursor-pointer whitespace-nowrap"
+                      >
+                        Add
+                      </button>
                     </div>
                   </div>
-                  <div className="flex items-center gap-1.5 shrink-0">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        onAddTrackToQueue(track);
-                        onPlayTrack(track);
-                      }}
-                      className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold rounded-sm cursor-pointer whitespace-nowrap ${skin.accentBgClass}`}
-                    >
-                      <Play className="w-3 h-3" />
-                      <span>Play</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        onAddTrackToQueue(track);
-                        onNotify(`Added "${track.title}" from Spotify to playlist.`);
-                      }}
-                      className={`px-2.5 py-1.5 text-xs font-medium rounded-sm cursor-pointer whitespace-nowrap ${skin.buttonBg} ${skin.buttonText} bevel-btn`}
-                    >
-                      Add
-                    </button>
-                  </div>
-                </div>
-              ))}
+                ))}
+              </div>
+              <div className="px-3 py-2.5 border-t border-white/10 bg-[#191414] flex items-center justify-between gap-2">
+                <span className="text-[11px] text-slate-400">
+                  Showing {Math.min(20, spotifySearchResults.length)} Spotify results
+                </span>
+                <SpotifyActionLink
+                  href={`https://open.spotify.com/search/${encodeURIComponent(spotifySearchQuery.trim())}`}
+                  label="OPEN SPOTIFY"
+                />
+              </div>
             </div>
           )}
         </div>
 
-        {/* Connected Spotify Live Now Playing Strip */}
+        {/* Dedicated Full-Width Spotify Playlists Shelf (Max 20 items + End-of-Shelf OPEN SPOTIFY Link) */}
         {platformStatus?.spotify.connected && (
-          <div className="pt-4 border-t border-white/10 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-            <div className="flex items-center gap-3 min-w-0">
-              {spotifyNowPlaying?.track?.artworkUrl && (
-                <img
-                  src={spotifyNowPlaying.track.artworkUrl}
-                  alt={spotifyNowPlaying.track.title}
-                  width={44}
-                  height={44}
-                  referrerPolicy="no-referrer"
-                  className="w-11 h-11 rounded-xs object-cover shrink-0"
-                />
-              )}
-              <div className="min-w-0">
-                <p className="text-sm font-medium text-white truncate">
-                  {spotifyNowPlaying?.active && spotifyNowPlaying.track
-                    ? spotifyNowPlaying.track.title
-                    : `Connected as ${platformStatus.spotify.profile?.displayName ?? 'Spotify User'}`}
-                </p>
-                <p className="text-xs text-slate-400 truncate">
-                  {spotifyNowPlaying?.active && spotifyNowPlaying.track
-                    ? spotifyNowPlaying.track.artist
-                    : 'Play a song in Spotify, then click Refresh'}
-                </p>
-              </div>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-              <button
-                type="button"
-                onClick={onRefreshSpotify}
-                aria-label="Refresh Spotify"
-                className={`p-2 rounded-sm cursor-pointer ${skin.buttonBg} ${skin.buttonText} bevel-btn`}
-              >
-                <RefreshCw className="w-3.5 h-3.5" />
-              </button>
-              <button
-                type="button"
-                onClick={() => onSpotifyControl('previous')}
-                aria-label="Spotify previous"
-                className={`p-2 rounded-sm cursor-pointer ${skin.buttonBg} ${skin.buttonText} bevel-btn`}
-              >
-                <SkipBack className="w-3.5 h-3.5" />
-              </button>
-              <button
-                type="button"
-                onClick={() => onSpotifyControl(spotifyNowPlaying?.isPlaying ? 'pause' : 'play')}
-                aria-label="Spotify play or pause"
-                className={`p-2 rounded-sm cursor-pointer ${skin.buttonBg} ${skin.buttonText} bevel-btn`}
-              >
-                {spotifyNowPlaying?.isPlaying ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
-              </button>
-              <button
-                type="button"
-                onClick={() => onSpotifyControl('next')}
-                aria-label="Spotify next"
-                className={`p-2 rounded-sm cursor-pointer ${skin.buttonBg} ${skin.buttonText} bevel-btn`}
-              >
-                <SkipForward className="w-3.5 h-3.5" />
-              </button>
-              <button
-                type="button"
-                onClick={onSyncSpotifyVisualizer}
-                className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-sm cursor-pointer ${skin.accentBgClass}`}
-              >
-                <Radio className="w-3.5 h-3.5" />
-                <span>Visualize</span>
-              </button>
-            </div>
-          </div>
-        )}
-
-        {/* Connected Spotify User Playlists Importer */}
-        {platformStatus?.spotify.connected && (
-          <div className="pt-4 border-t border-white/10 space-y-3">
+          <div className="pt-4 border-t border-white/12 space-y-3">
             <div className="flex items-center justify-between gap-2">
               <div>
-                <h2 className="text-xs font-semibold text-white">
+                <p className="text-sm font-semibold text-white">
                   Your Spotify Playlists
                   {spotifyWebPlayerReady && (
-                    <span className="ml-2 text-[11px] font-normal text-emerald-400">
-                      · Full-track Spotify Web Player ready
+                    <span className="ml-2 text-xs font-normal text-[#1ED760]">
+                      &middot; Web Playback ready
                     </span>
                   )}
-                </h2>
-                <p className="text-[11px] text-slate-400">
-                  Import any playlist straight into the queue and start playing.
+                </p>
+                <p className="text-xs text-slate-400">
+                  Up to 20 playlists from your Spotify library.
                 </p>
               </div>
               {onRefreshSpotifyPlaylists && (
@@ -646,7 +732,7 @@ export function PlatformHub({
                   type="button"
                   disabled={loadingSpotifyPlaylists}
                   onClick={onRefreshSpotifyPlaylists}
-                  className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-sm cursor-pointer disabled:opacity-50 ${skin.buttonBg} ${skin.buttonText} bevel-btn`}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-sm border border-white/20 text-white hover:bg-white/10 cursor-pointer disabled:opacity-50"
                 >
                   <RefreshCw className={`w-3.5 h-3.5 ${loadingSpotifyPlaylists ? 'animate-spin' : ''}`} />
                   <span>{loadingSpotifyPlaylists ? 'Loading...' : 'Refresh'}</span>
@@ -655,51 +741,58 @@ export function PlatformHub({
             </div>
 
             {spotifyPlaylists.length > 0 ? (
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-56 overflow-y-auto retro-scroll pr-1">
-                {spotifyPlaylists.map((pl) => {
-                  const busy = importingPlaylistId === pl.id;
-                  return (
-                    <div
-                      key={pl.id}
-                      className="flex items-center justify-between gap-2.5 p-2 rounded-sm bg-black/40 border border-white/10"
-                    >
-                      <div className="flex items-center gap-2.5 min-w-0">
-                        {pl.artworkUrl ? (
-                          <img
+              <div className="space-y-3">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 max-h-64 overflow-y-auto retro-scroll pr-1">
+                  {spotifyPlaylists.slice(0, 20).map((pl) => {
+                    const busy = importingPlaylistId === pl.id;
+                    return (
+                      <div
+                        key={pl.id}
+                        className="flex items-center justify-between gap-3 p-2.5 rounded-sm bg-black/45 border border-white/12"
+                      >
+                        <div className="flex items-center gap-3 min-w-0 flex-1">
+                          <SpotifyArtwork
                             src={pl.artworkUrl}
-                            alt=""
-                            width={36}
-                            height={36}
-                            loading="lazy"
-                            referrerPolicy="no-referrer"
-                            className="w-9 h-9 rounded-xs object-cover shrink-0 bg-slate-900"
+                            alt={pl.name}
+                            sizeClass="w-10 h-10"
+                            href={pl.externalUrl}
                           />
-                        ) : (
-                          <div className="w-9 h-9 rounded-xs bg-slate-800 flex items-center justify-center shrink-0">
-                            <Disc3 className="w-4 h-4 text-slate-500" />
+                          <div className="min-w-0 flex-1">
+                            <p title={pl.name} className="text-xs font-semibold text-white truncate">
+                              {pl.name}
+                            </p>
+                            <p title={`${pl.trackCount} tracks · ${pl.owner}`} className="text-[11px] text-slate-400 truncate mt-0.5">
+                              {pl.trackCount} tracks &middot; {pl.owner}
+                            </p>
+                            <div className="mt-1">
+                              <SpotifyActionLink href={pl.externalUrl} label="OPEN SPOTIFY" className="text-[10px]" />
+                            </div>
                           </div>
-                        )}
-                        <div className="min-w-0">
-                          <p className="text-xs font-medium text-slate-100 truncate">{pl.name}</p>
-                          <p className="text-[11px] text-slate-400 truncate">
-                            {pl.trackCount} tracks · {pl.owner}
-                          </p>
                         </div>
+                        {onImportSpotifyPlaylist && (
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => onImportSpotifyPlaylist(pl)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-bold rounded-sm bg-[#1ED760] hover:brightness-110 text-[#191414] cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-50"
+                          >
+                            <Play className="w-3 h-3 fill-current" />
+                            <span>{busy ? 'Loading...' : 'Play'}</span>
+                          </button>
+                        )}
                       </div>
-                      {onImportSpotifyPlaylist && (
-                        <button
-                          type="button"
-                          disabled={busy}
-                          onClick={() => onImportSpotifyPlaylist(pl)}
-                          className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold rounded-sm cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-50 ${skin.accentBgClass}`}
-                        >
-                          <Play className="w-3 h-3" />
-                          <span>{busy ? 'Loading...' : 'Play'}</span>
-                        </button>
-                      )}
-                    </div>
-                  );
-                })}
+                    );
+                  })}
+                </div>
+                <div className="flex items-center justify-between gap-2 pt-1">
+                  <span className="text-[11px] text-slate-400">
+                    Showing {Math.min(20, spotifyPlaylists.length)} Spotify playlists
+                  </span>
+                  <SpotifyActionLink
+                    href="https://open.spotify.com/collection/playlists"
+                    label="OPEN SPOTIFY"
+                  />
+                </div>
               </div>
             ) : (
               <p className="text-xs text-slate-400">
@@ -710,7 +803,49 @@ export function PlatformHub({
             )}
           </div>
         )}
+
+        {/* Collapsible Spotify Redirect URI Helper */}
+        {platformStatus && (
+          <div className="pt-2 border-t border-white/10">
+            <button
+              type="button"
+              onClick={() => setShowDevSetup((prev) => !prev)}
+              className="inline-flex items-center gap-1.5 text-xs text-slate-400 hover:text-white cursor-pointer"
+            >
+              <span>Developer OAuth Redirect URI</span>
+              {showDevSetup ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+            </button>
+
+            {showDevSetup && (
+              <div className="mt-3 space-y-1.5 text-xs text-slate-400">
+                <p className="text-white font-medium">Spotify Redirect URI</p>
+                <p>
+                  Add this exact URI in Spotify Developer Dashboard &rarr; Settings &rarr; Redirect URIs and click Save
+                  {!platformStatus.spotify.configured ? ' (and set SPOTIFY_CLIENT_ID & SPOTIFY_CLIENT_SECRET)' : ''}:
+                </p>
+                <div className="flex items-center gap-2 bg-black/60 border border-white/15 rounded-xs px-2.5 py-1.5">
+                  <code className="font-mono-tabular text-[11px] text-slate-200 truncate flex-1">
+                    {platformStatus.spotify.callbackUrl}
+                  </code>
+                  <button
+                    type="button"
+                    onClick={() => void copyText('spotify-cb', platformStatus.spotify.callbackUrl)}
+                    className="text-slate-300 hover:text-white cursor-pointer shrink-0"
+                    aria-label="Copy Spotify callback URL"
+                  >
+                    {copiedKey === 'spotify-cb' ? (
+                      <Check className="w-3.5 h-3.5 text-[#1ED760]" />
+                    ) : (
+                      <Copy className="w-3.5 h-3.5" />
+                    )}
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
       </section>
+
 
       {/* 2. Listen from Any Browser Tab or Line-In Audio Input */}
       <section className={`border ${skin.chassisBorder} ${skin.panelBg} rounded-lg p-5 sm:p-6 space-y-4`}>

@@ -14,12 +14,10 @@ export type VisualizerMode =
   | 'aurora'
   | 'eclipse'
   | 'kaleidoscope'
-  | 'electric-nebula'
   | 'planet-earth'
   | 'fractal-spiral'
-  | 'liquid-chrome'
-  | 'optical-vortex'
   | 'escher-cubes'
+  | 'all-seeing-eye'
   | 'alchemy'
   | 'milkdrop-vortex'
   | 'starfield-tunnel'
@@ -57,6 +55,16 @@ export type SynthPresetId = 'y2k-trance' | 'jungle-97' | 'acid-303' | 'triphop-0
 
 export type AudioInputKind = 'file-or-stream' | 'synth' | 'tab-capture' | 'mic-capture' | 'spotify-sync';
 
+export interface SpotifyPlaybackRestrictions {
+  seeking?: boolean;
+  skippingPrev?: boolean;
+  skippingNext?: boolean;
+  togglingShuffle?: boolean;
+  togglingRepeat?: boolean;
+  pausing?: boolean;
+  resuming?: boolean;
+}
+
 export interface Track {
   id: string;
   title: string;
@@ -71,6 +79,11 @@ export interface Track {
   synthPresetId?: SynthPresetId;
   bpm?: number;
   spotifyUri?: string;
+  spotifyId?: string;
+  explicit?: boolean;
+  mediaType?: 'track' | 'episode';
+  showName?: string;
+  requestedBy?: string;
 }
 
 export interface AudioFrame {
@@ -105,6 +118,7 @@ export interface ProviderConnectionInfo {
 }
 
 export interface PlatformStatusResponse {
+  sessionToken?: string | null;
   spotify: ProviderConnectionInfo;
 }
 
@@ -113,11 +127,16 @@ export interface SpotifyNowPlaying {
   isPlaying: boolean;
   progressMs?: number;
   deviceName?: string;
+  restrictions?: SpotifyPlaybackRestrictions;
   track: {
     id: string;
+    uri?: string;
     title: string;
     artist: string;
     album: string;
+    showName?: string;
+    mediaType?: 'track' | 'episode';
+    explicit?: boolean;
     durationMs: number;
     artworkUrl: string;
     previewUrl: string | null;
@@ -185,6 +204,10 @@ export interface RoomQueueTrack {
   synthPresetId?: SynthPresetId;
   requestedBy?: string;
   spotifyUri?: string;
+  spotifyId?: string;
+  explicit?: boolean;
+  mediaType?: 'track' | 'episode';
+  showName?: string;
 }
 
 export interface SharedRoomState {

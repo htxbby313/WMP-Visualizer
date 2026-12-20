@@ -1,5 +1,5 @@
 import { DiscordSDK } from '@discord/embedded-app-sdk';
-import type { DiscordConfigInfo } from '../types/player';
+import type { DiscordConfigInfo, VisualizerMode } from '../types/player';
 
 export interface DiscordActivitySession {
   inDiscord: boolean;
@@ -15,6 +15,28 @@ export interface DiscordActivitySession {
   } | null;
   error: string | null;
 }
+
+export interface DiscordRichPresenceOptions {
+  details: string;
+  state: string;
+  visualizerMode?: VisualizerMode;
+  visualizerName?: string;
+  isPlaying?: boolean;
+  isLiveCapture?: boolean;
+  roomId?: string | null;
+  participantCount?: number;
+}
+
+const PUBLIC_DISCOVERY_BASE = 'https://wmp-visualizer.ai.studio/discovery';
+
+const VISUALIZER_RICH_PRESENCE_ART: Partial<Record<VisualizerMode, string>> = {
+  'starfield-tunnel': `${PUBLIC_DISCOVERY_BASE}/star-tunnel.jpeg`,
+  'all-seeing-eye': `${PUBLIC_DISCOVERY_BASE}/cosmic-eye.jpeg`,
+  firestorm: `${PUBLIC_DISCOVERY_BASE}/firestorm.jpeg`,
+  'geiss-plasma': `${PUBLIC_DISCOVERY_BASE}/lava-lamp.jpeg`,
+};
+
+const DEFAULT_COVER_ART_URL = `${PUBLIC_DISCOVERY_BASE}/cover-art.jpg`;
 
 export function isRunningInsideDiscord(): boolean {
   if (typeof window === 'undefined') return false;
@@ -44,12 +66,27 @@ export function getInitialRoomIdFromUrl(): string | null {
   return null;
 }
 
+export function getDiscordGuildIdFromUrl(): string | null {
+  if (typeof window === 'undefined') return null;
+  const params = new URLSearchParams(window.location.search);
+  const guildId = params.get('guild_id');
+  if (guildId && /^\d{15,22}$/.test(guildId)) {
+    return guildId;
+  }
+  return null;
+}
+
 export function getDiscordClientIdFromHost(): string | null {
   if (typeof window === 'undefined') return null;
+  const params = new URLSearchParams(window.location.search);
+  const paramClientId = params.get('client_id');
+  if (paramClientId && /^\d{15,22}$/.test(paramClientId)) {
+    return paramClientId;
+  }
   const host = window.location.hostname.toLowerCase();
   if (host.endsWith('.discordsays.com')) {
-    const sub = host.slice(0, -'.discordsays.com'.length);
-    if (/^\d{15,22}$/.test(sub)) return sub;
+    const firstLabel = host.split('.')[0] || '';
+    if (/^\d{15,22}$/.test(firstLabel)) return firstLabel;
   }
   return null;
 }
@@ -58,12 +95,21 @@ export function getDiscordClientIdFromHost(): string | null {
 // so Discord dismisses its "Starting Activity..." overlay right away.
 let eagerSdk: DiscordSDK | null = null;
 let eagerReadyPromise: Promise<void> | null = null;
+let sessionStartSec: number = Math.floor(Date.now() / 1000);
+
+export function hasEagerDiscordSdk(): boolean {
+  return Boolean(eagerSdk);
+}
 
 function ensureEagerDiscordSdk(fallbackClientId?: string): DiscordSDK | null {
   if (eagerSdk) return eagerSdk;
   if (!isRunningInsideDiscord()) return null;
 
-  const clientId = getDiscordClientIdFromHost() || fallbackClientId?.trim() || '';
+  const envClientId =
+    typeof import.meta !== 'undefined' && typeof import.meta.env?.VITE_DISCORD_CLIENT_ID === 'string'
+      ? import.meta.env.VITE_DISCORD_CLIENT_ID.trim()
+      : '';
+  const clientId = getDiscordClientIdFromHost() || fallbackClientId?.trim() || envClientId;
   if (!clientId) return null;
 
   try {
@@ -134,6 +180,8 @@ export async function connectDiscordActivity(
       new Promise<void>((resolve) => window.setTimeout(resolve, 3500)),
     ]);
 
+    sessionStartSec = Math.floor(Date.now() / 1000);
+
     try {
       await sdk.subscribe('ACTIVITY_LAYOUT_MODE_UPDATE', handleLayout);
     } catch {
@@ -188,15 +236,19 @@ export async function connectDiscordActivity(
         // Optional channel metadata (requires guilds scope)
       }
     }
-
-    // Best-effort Rich Presence update (type 2 = Listening) matching the user's Discord Presence settings
-    void updateDiscordRichPresence('90s-2000s retro visualizer', 'Nostalgia');
-
     const roomId = sdk.channelId
       ? `ch-${sdk.channelId}`
       : sdk.instanceId
         ? `inst-${sdk.instanceId}`
         : fallbackRoomId;
+
+    // Best-effort initial Rich Presence update (type 2 = Listening)
+    void updateDiscordRichPresence({
+      details: '90s-2000s Retro Music Visualizer',
+      state: 'Nostalgia • 19 Visualizers',
+      roomId,
+      participantCount: 1,
+    });
 
     return {
       session: {
@@ -241,19 +293,66 @@ export async function openDiscordExternalUrl(url: string): Promise<boolean> {
 }
 
 export async function updateDiscordRichPresence(
-  details = '90s-2000s retro visualizer',
-  state = 'Nostalgia',
+  input: DiscordRichPresenceOptions | string = '90s-2000s Retro Music Visualizer',
+  legacyState = 'Nostalgia',
 ): Promise<void> {
   if (!eagerSdk) return;
+
+  const opts: DiscordRichPresenceOptions =
+    typeof input === 'string' ? { details: input, state: legacyState } : input;
+
+  const details = opts.details.trim().slice(0, 120) || 'WMP Visualizer';
+  const state = opts.state.trim().slice(0, 120) || 'Nostalgia';
+  const largeImage =
+    (opts.visualizerMode && VISUALIZER_RICH_PRESENCE_ART[opts.visualizerMode]) || DEFAULT_COVER_ART_URL;
+  const largeText = (
+    opts.visualizerName ? `${opts.visualizerName} — WMP Visualizer` : 'WMP Visualizer'
+  ).slice(0, 120);
+  const smallText = opts.isLiveCapture
+    ? 'Live Audio Reactive'
+    : opts.isPlaying
+      ? 'Now Playing'
+      : 'WMP Visualizer';
+
+  const party =
+    opts.roomId && opts.roomId.length >= 2
+      ? {
+          id: opts.roomId.slice(0, 64),
+          size: [Math.max(1, Math.min(25, opts.participantCount ?? 1)), 25],
+        }
+      : undefined;
+
+  const baseActivity = {
+    type: 2, // ActivityTypes.Listening
+    details,
+    state,
+    timestamps: {
+      start: sessionStartSec,
+    },
+    ...(party ? { party } : {}),
+    instance: true,
+  };
+
   try {
     await eagerSdk.commands.setActivity({
       activity: {
-        type: 2, // ActivityTypes.Listening
-        details: details.slice(0, 120),
-        state: state.slice(0, 120),
+        ...baseActivity,
+        assets: {
+          large_image: largeImage,
+          large_text: largeText,
+          small_image: DEFAULT_COVER_ART_URL,
+          small_text: smallText,
+        },
       },
     });
   } catch {
-    // Rich Presence requires rpc.activities.write; ignore gracefully if unavailable
+    // Fallback without external assets if Discord client rejects URL assets or lacks rpc.activities.write
+    try {
+      await eagerSdk.commands.setActivity({
+        activity: baseActivity,
+      });
+    } catch {
+      // Rich Presence requires rpc.activities.write; ignore gracefully if unavailable
+    }
   }
 }

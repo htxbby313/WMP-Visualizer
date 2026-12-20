@@ -362,15 +362,28 @@ export class RetroVisualizerRenderer {
   private earthSpin = 0; // smooth integrated Earth longitude spin
 
   // Cosmic Eye animation state (smooth 3D gaze saccades + realistic blinking eyelids)
-  private eyeLookX = 0;
-  private eyeLookY = 0;
-  private eyeTargetX = 0;
-  private eyeTargetY = 0;
-  private eyeSaccadeTimer = 70;
-  private eyeBlink = 0; // 0 = wide open, 1 = fully closed
-  private eyeBlinkStage: 'open' | 'closing' | 'hold' | 'opening' = 'open';
-  private eyeBlinkTimer = 140;
-  private eyeDoubleBlink = false;
+  private cosmicPupilStars: Array<{
+    ang: number;
+    dist: number;
+    size: number;
+    twinkle: number;
+    temp: number;
+  }> = [];
+  private cosmicRingDust: Array<{
+    ang: number;
+    dist: number;
+    size: number;
+    twinkle: number;
+  }> = [];
+  private cosmicTendrils: Array<{
+    baseAng: number;
+    layer: 0 | 1; // 0 = deep secondary hue, 1 = bright primary electric filament
+    curlAmp: number;
+    curlFreq: number;
+    phase: number;
+    forkOffset: number;
+    weight: number;
+  }> = [];
 
   // Volumetric Firestorm advection state
   private fireRise = 0;
@@ -538,6 +551,49 @@ export class RetroVisualizerRenderer {
     }
 
     this.initLavaLamp();
+    this.initCosmicEye();
+  }
+
+  private initCosmicEye(): void {
+    this.cosmicPupilStars = [];
+    for (let i = 0; i < 64; i++) {
+      this.cosmicPupilStars.push({
+        ang: Math.random() * Math.PI * 2,
+        dist: Math.sqrt(Math.random()) * 0.92,
+        size: 0.45 + Math.pow(Math.random(), 2.1) * 1.65,
+        twinkle: Math.random() * Math.PI * 2,
+        temp: Math.random(),
+      });
+    }
+
+    this.cosmicRingDust = [];
+    for (let i = 0; i < 90; i++) {
+      this.cosmicRingDust.push({
+        ang: Math.random() * Math.PI * 2,
+        dist: 1.08 + Math.random() * 1.48,
+        size: 0.45 + Math.random() * 1.15,
+        twinkle: Math.random() * Math.PI * 2,
+      });
+    }
+
+    // 108 organic swirling electric iris plasma tendrils (48 deep secondary + 60 bright primary)
+    this.cosmicTendrils = [];
+    const totalTendrils = 108;
+    for (let i = 0; i < totalTendrils; i++) {
+      const layer: 0 | 1 = i < 48 ? 0 : 1;
+      const countInLayer = layer === 0 ? 48 : 60;
+      const idxInLayer = layer === 0 ? i : i - 48;
+      const baseAng = (idxInLayer / countInLayer) * Math.PI * 2 + (Math.random() - 0.5) * 0.06;
+      this.cosmicTendrils.push({
+        baseAng,
+        layer,
+        curlAmp: (layer === 0 ? 0.16 : 0.2) * (0.65 + Math.random() * 0.7) * (i % 2 === 0 ? 1 : -1),
+        curlFreq: 1.45 + Math.random() * 1.25,
+        phase: Math.random() * Math.PI * 2,
+        forkOffset: (Math.random() - 0.5) * 0.14,
+        weight: 0.65 + Math.random() * 0.75,
+      });
+    }
   }
 
 
@@ -745,15 +801,6 @@ export class RetroVisualizerRenderer {
     this.trebleHistory.fill(0);
     this.cascadeHead = 0;
     this.ringCascade = [0, 0, 0, 0];
-    this.eyeLookX = 0;
-    this.eyeLookY = 0;
-    this.eyeTargetX = 0;
-    this.eyeTargetY = 0;
-    this.eyeSaccadeTimer = 60;
-    this.eyeBlink = 0;
-    this.eyeBlinkStage = 'open';
-    this.eyeBlinkTimer = 110;
-    this.eyeDoubleBlink = false;
     this.tunnelBeatWaves = [];
     this.tunnelWaveQueue = [];
     this.tunnelCurveX = 0.08;
@@ -4981,8 +5028,8 @@ export class RetroVisualizerRenderer {
   /**
    * Cosmic Eye (Living 3D Animated Eyeball)
    * Pure pitch-black backdrop with a realistic 3D shaded eyeball that smoothly looks around
-   * with natural saccades, dilates its pupil and shimmers its iris to the music, and blinks
-   * with curved organic eyelids casting real shadows across the sclera.
+   * Cosmic Eye (Glowing Circular Cosmic Iris, Electric Plasma Tendrils, Galaxy Pupil & Neon Waveform Rings)
+   * Matches the signature Cosmic Eye artwork while dynamically cycling or locking to any user color preset.
    */
   private renderCosmicEye(
     ctx: CanvasRenderingContext2D,
@@ -4992,306 +5039,396 @@ export class RetroVisualizerRenderer {
     sens: number,
     reducedMotion: boolean,
   ): void {
-    ctx.fillStyle = '#000000';
-    ctx.fillRect(0, 0, w, h);
-
     const cx = w * 0.5;
     const cy = h * 0.5;
     const minDim = Math.min(w, h);
-    const spring = Math.max(-0.12, this.breathPulse);
-    const dyn = Math.min(1.5, 0.3 + this.smoothBass * 0.8 + Math.max(0, spring) * 0.55);
+    const bass = Math.min(1.45, this.smoothBass * sens);
+    const mid = Math.min(1.45, this.smoothMid * sens);
+    const treble = Math.min(1.45, this.smoothTreble * sens);
+    const kick = this.beatPunch;
+    const snare = this.snarePunch;
+    const spring = Math.max(-0.1, this.breathPulse);
+    const bassSurge = Math.max(0, this.bcRel[0] - 1.04);
+    const dyn = Math.min(1.5, 0.35 + bass * 0.72 + kick * 0.45 + Math.max(0, spring) * 0.35);
 
-    const irisHue =
-      this.colorSpec.mode === 'cycle'
-        ? (198 + Math.sin(this.flowTime * 0.28) * 32 + 360) % 360
-        : this.colorSpec.baseHue;
+    // Pure pitch-black space background
+    ctx.fillStyle = '#000000';
+    ctx.fillRect(0, 0, w, h);
 
-    // 1. Update natural gaze saccades & micro-drift
-    if (!reducedMotion) {
-      this.eyeSaccadeTimer -= 1;
-      const beatGlance = this.snarePunch > 0.72 && this.eyeSaccadeTimer < 55;
-      if (this.eyeSaccadeTimer <= 0 || beatGlance) {
-        // 30% chance to return to direct eye contact at center, otherwise glance smoothly across the 3D sphere
-        if (Math.random() < 0.28) {
-          this.eyeTargetX = (Math.random() - 0.5) * 0.08;
-          this.eyeTargetY = (Math.random() - 0.5) * 0.06;
-        } else {
-          const ang = Math.random() * Math.PI * 2;
-          const dist = 0.22 + Math.random() * 0.32;
-          this.eyeTargetX = Math.cos(ang) * dist;
-          this.eyeTargetY = Math.sin(ang) * dist * 0.72;
-        }
-        this.eyeSaccadeTimer = 75 + Math.floor(Math.random() * 125);
-      }
+    // Color system: in Auto ('cycle') mode, anchored around electric cyan + vivid violet/indigo cycling smoothly;
+    // in fixed/custom color mode, locks strictly to the user's chosen hue with harmonious tonal depth.
+    const isFixed = this.colorSpec.mode !== 'cycle';
+    const primaryHue = isFixed
+      ? this.colorSpec.baseHue
+      : (192 + Math.sin(this.hueClock * (Math.PI / 180) * 0.65) * 42 + this.hueClock * 0.18 + 360) % 360;
+    const secondaryHue = isFixed
+      ? (this.colorSpec.baseHue + 28) % 360
+      : (primaryHue + 64) % 360;
+    const coreTintHue = isFixed
+      ? (this.colorSpec.baseHue - 12 + 360) % 360
+      : (primaryHue - 8 + 360) % 360;
 
-      // Fast saccade ease + tiny organic ocular fixation drift
-      const driftX = Math.sin(this.flowTime * 1.35) * 0.025;
-      const driftY = Math.cos(this.flowTime * 1.12) * 0.018;
-      this.eyeLookX += (this.eyeTargetX + driftX - this.eyeLookX) * 0.12;
-      this.eyeLookY += (this.eyeTargetY + driftY - this.eyeLookY) * 0.12;
+    // Proportional geometry matching the Cosmic Eye framing
+    const irisR = minDim * (0.278 + bass * 0.018 + Math.max(0, spring) * 0.016 + kick * 0.01);
+    const pupilR = irisR * (0.435 + bass * 0.055 + kick * 0.045 + Math.max(0, spring) * 0.04);
+    const tFlow = reducedMotion ? this.flowTime * 0.25 : this.flowTime;
 
-      // 2. Update realistic eyelid blinking state machine (fast close -> brief hold -> smooth open)
-      if (this.eyeBlinkStage === 'open') {
-        this.eyeBlinkTimer -= 1;
-        if (this.eyeBlinkTimer <= 0) {
-          this.eyeBlinkStage = 'closing';
-          this.eyeDoubleBlink = Math.random() < 0.22;
-        }
-      } else if (this.eyeBlinkStage === 'closing') {
-        this.eyeBlink = Math.min(1, this.eyeBlink + 0.18);
-        if (this.eyeBlink >= 1) {
-          this.eyeBlinkStage = 'hold';
-          this.eyeBlinkTimer = 2 + Math.floor(Math.random() * 3);
-        }
-      } else if (this.eyeBlinkStage === 'hold') {
-        this.eyeBlinkTimer -= 1;
-        if (this.eyeBlinkTimer <= 0) {
-          this.eyeBlinkStage = 'opening';
-        }
-      } else if (this.eyeBlinkStage === 'opening') {
-        this.eyeBlink = Math.max(0, this.eyeBlink - 0.115);
-        if (this.eyeBlink <= 0) {
-          this.eyeBlinkStage = 'open';
-          if (this.eyeDoubleBlink) {
-            this.eyeDoubleBlink = false;
-            this.eyeBlinkTimer = 10 + Math.floor(Math.random() * 8);
-          } else {
-            this.eyeBlinkTimer = 145 + Math.floor(Math.random() * 195);
-          }
-        }
-      }
-    } else {
-      this.eyeLookX *= 0.9;
-      this.eyeLookY *= 0.9;
-      this.eyeBlink = 0;
-    }
-
-    // Smooth ease-in-out curve for eyelid travel
-    const blinkT = this.eyeBlink * this.eyeBlink * (3 - 2 * this.eyeBlink);
-
-    // Centered 3D eyeball radius breathing gently with the bass
-    const eyeR = minDim * (0.285 + this.smoothBass * 0.022 + Math.max(0, spring) * 0.02);
-    const lidHalfW = eyeR * 1.18;
-
-    // Whisper-soft atmospheric aura directly behind the eye (fades cleanly to pure black)
     ctx.save();
     ctx.globalCompositeOperation = 'lighter';
-    const auraR = eyeR * 1.62;
-    const auraGrad = ctx.createRadialGradient(cx, cy, eyeR * 0.55, cx, cy, auraR);
-    auraGrad.addColorStop(0, `hsla(${irisHue}, 92%, 52%, ${(0.14 + dyn * 0.12) * (1 - blinkT * 0.65)})`);
-    auraGrad.addColorStop(0.55, `hsla(${irisHue}, 86%, 34%, ${(0.045 + dyn * 0.04) * (1 - blinkT * 0.65)})`);
-    auraGrad.addColorStop(1, 'rgba(0, 0, 0, 0)');
-    ctx.fillStyle = auraGrad;
-    ctx.beginPath();
-    ctx.arc(cx, cy, auraR, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.restore();
 
-    // Eyelid aperture curve geometry:
-    // Upper lid sweeps ~82% downward, lower lid lifts ~18% upward to meet at the natural closed crease
-    const lidMeetY = cy + eyeR * 0.18;
-    const openTopCtrlY = cy - eyeR * 1.44;
-    const openBotCtrlY = cy + eyeR * 1.44;
-    const closedCtrlY = lidMeetY + eyeR * 0.22;
-
-    const topCtrlY = openTopCtrlY + (closedCtrlY - openTopCtrlY) * blinkT;
-    const botCtrlY = openBotCtrlY + (closedCtrlY - openBotCtrlY) * blinkT;
-    const cornerY = cy + eyeR * 0.06 * blinkT;
-
-    const traceAperturePath = () => {
+    // 1. Subtle deep-space stardust glinting between the outer neon rings
+    const dustRot = tFlow * 0.035;
+    for (let i = 0; i < this.cosmicRingDust.length; i++) {
+      const d = this.cosmicRingDust[i];
+      const ang = d.ang + dustRot * (i % 2 === 0 ? 1 : -0.6);
+      const r = irisR * d.dist;
+      const sx = cx + Math.cos(ang) * r;
+      const sy = cy + Math.sin(ang) * r;
+      if (sx < 0 || sx > w || sy < 0 || sy > h) continue;
+      const tw = 0.35 + 0.65 * (0.5 + 0.5 * Math.sin(tFlow * 2.4 + d.twinkle));
+      const a = tw * (0.28 + treble * 0.35);
+      const hDust = i % 3 === 0 ? secondaryHue : primaryHue;
+      ctx.fillStyle = `hsla(${hDust}, 78%, 84%, ${a.toFixed(3)})`;
       ctx.beginPath();
-      ctx.moveTo(cx - lidHalfW, cornerY);
-      ctx.quadraticCurveTo(cx, topCtrlY, cx + lidHalfW, cornerY);
-      ctx.quadraticCurveTo(cx, botCtrlY, cx - lidHalfW, cornerY);
-      ctx.closePath();
-    };
-
-    // 3. Draw the 3D shaded eyeball, iris, and pupil clipped cleanly inside the blinking eyelids
-    if (blinkT < 0.992) {
-      ctx.save();
-      traceAperturePath();
-      ctx.clip();
-
-      // Also clip to the 3D eyeball sphere silhouette so sclera edges are razor-clean
-      ctx.beginPath();
-      ctx.arc(cx, cy, eyeR, 0, Math.PI * 2);
-      ctx.clip();
-
-      // 3D Spherical Sclera shading (soft studio light from upper-right, velvety shadow on lower-left)
-      const scleraGrad = ctx.createRadialGradient(
-        cx + eyeR * 0.28,
-        cy - eyeR * 0.24,
-        eyeR * 0.06,
-        cx - eyeR * 0.04,
-        cy + eyeR * 0.04,
-        eyeR * 1.06,
-      );
-      scleraGrad.addColorStop(0, '#f7f9fc');
-      scleraGrad.addColorStop(0.42, '#d8dfe9');
-      scleraGrad.addColorStop(0.76, '#7a8494');
-      scleraGrad.addColorStop(0.94, '#242a35');
-      scleraGrad.addColorStop(1, '#080a0f');
-      ctx.fillStyle = scleraGrad;
-      ctx.fillRect(cx - eyeR - 2, cy - eyeR - 2, eyeR * 2 + 4, eyeR * 2 + 4);
-
-      // Subtle warm organic sclera tint near the outer corners
-      const cornerTint = ctx.createRadialGradient(cx, cy, eyeR * 0.62, cx, cy, eyeR);
-      cornerTint.addColorStop(0, 'rgba(0, 0, 0, 0)');
-      cornerTint.addColorStop(0.82, 'rgba(130, 82, 92, 0.08)');
-      cornerTint.addColorStop(1, 'rgba(6, 8, 14, 0.52)');
-      ctx.fillStyle = cornerTint;
-      ctx.fillRect(cx - eyeR, cy - eyeR, eyeR * 2, eyeR * 2);
-
-      // 3D Sphere Projection for Iris & Pupil based on current gaze (eyeLookX, eyeLookY)
-      const lookMag = Math.min(0.62, Math.hypot(this.eyeLookX, this.eyeLookY));
-      const lookAng = Math.atan2(this.eyeLookY, this.eyeLookX);
-      const irisCx = cx + this.eyeLookX * eyeR * 0.78;
-      const irisCy = cy + this.eyeLookY * eyeR * 0.78;
-      const foreshorten = Math.sqrt(Math.max(0.46, 1 - lookMag * lookMag * 0.85));
-      const irisR = eyeR * (0.42 + this.smoothMid * 0.025);
-      const pupilR = irisR * (0.37 + this.smoothBass * 0.14 + Math.max(0, spring) * 0.16);
-
-      ctx.save();
-      ctx.translate(irisCx, irisCy);
-      ctx.rotate(lookAng);
-      ctx.scale(foreshorten, 1);
-      ctx.rotate(-lookAng);
-
-      // Soft recessed limbal shadow halo around the iris
-      const limbalHalo = ctx.createRadialGradient(0, 0, irisR * 0.75, 0, 0, irisR * 1.14);
-      limbalHalo.addColorStop(0, `hsla(${irisHue}, 75%, 18%, 0.72)`);
-      limbalHalo.addColorStop(0.7, `hsla(${irisHue}, 65%, 14%, 0.28)`);
-      limbalHalo.addColorStop(1, 'rgba(0, 0, 0, 0)');
-      ctx.fillStyle = limbalHalo;
-      ctx.beginPath();
-      ctx.arc(0, 0, irisR * 1.14, 0, Math.PI * 2);
+      ctx.arc(sx, sy, d.size, 0, Math.PI * 2);
       ctx.fill();
-
-      // Main vivid luminous iris body (inspired by the classic cyan-blue 3D eyeball, responsive to color picker)
-      const irisBody = ctx.createRadialGradient(
-        irisR * 0.12,
-        -irisR * 0.12,
-        pupilR * 0.65,
-        0,
-        0,
-        irisR,
-      );
-      irisBody.addColorStop(0, `hsla(${(irisHue + 18) % 360}, 95%, 74%, 1)`);
-      irisBody.addColorStop(0.46, `hsla(${irisHue}, 92%, 52%, 1)`);
-      irisBody.addColorStop(0.84, `hsla(${(irisHue - 12 + 360) % 360}, 88%, 28%, 1)`);
-      irisBody.addColorStop(1, `hsla(${(irisHue - 18 + 360) % 360}, 82%, 11%, 1)`);
-      ctx.fillStyle = irisBody;
-      ctx.beginPath();
-      ctx.arc(0, 0, irisR, 0, Math.PI * 2);
-      ctx.fill();
-
-      // Living radial iris fibers that shimmer gently with the frequency spectrum
-      ctx.save();
-      ctx.beginPath();
-      ctx.arc(0, 0, irisR * 0.96, 0, Math.PI * 2);
-      ctx.clip();
-      ctx.globalCompositeOperation = 'lighter';
-      const fiberCount = 48;
-      const fiberSpin = this.orbitAngleA * 0.08;
-      for (let i = 0; i < fiberCount; i++) {
-        const frac = i / fiberCount;
-        const ang = frac * Math.PI * 2 + fiberSpin;
-        const band = samplePeriodicBand(frame.freqData, frac, sens, 110);
-        const rIn = pupilR * (1.02 + (i % 3) * 0.06);
-        const rOut = irisR * (0.72 + (i % 2) * 0.18 + band * 0.12);
-        const fiberHue = (irisHue + (i % 2 === 0 ? 16 : -10) + 360) % 360;
-        ctx.strokeStyle = `hsla(${fiberHue}, 96%, 72%, ${(0.12 + band * 0.24 + this.smoothTreble * 0.1).toFixed(3)})`;
-        ctx.lineWidth = 1.1 + band * 1.4;
-        ctx.beginPath();
-        ctx.moveTo(Math.cos(ang) * rIn, Math.sin(ang) * rIn);
-        ctx.lineTo(Math.cos(ang) * rOut, Math.sin(ang) * rOut);
-        ctx.stroke();
-      }
-
-      // Subtle inner collarette ring around the pupil
-      ctx.strokeStyle = `hsla(${(irisHue + 28) % 360}, 100%, 84%, ${(0.24 + dyn * 0.22).toFixed(3)})`;
-      ctx.lineWidth = 1.6;
-      ctx.beginPath();
-      ctx.arc(0, 0, pupilR * 1.24, 0, Math.PI * 2);
-      ctx.stroke();
-      ctx.restore();
-
-      // Deep velvety black dilating pupil
-      const pupilGrad = ctx.createRadialGradient(0, 0, pupilR * 0.55, 0, 0, pupilR * 1.12);
-      pupilGrad.addColorStop(0, '#000000');
-      pupilGrad.addColorStop(0.84, '#020409');
-      pupilGrad.addColorStop(1, 'rgba(0, 0, 0, 0)');
-      ctx.fillStyle = pupilGrad;
-      ctx.beginPath();
-      ctx.arc(0, 0, pupilR * 1.12, 0, Math.PI * 2);
-      ctx.fill();
-
-      // Glossy corneal light reflection (offset slightly toward light source, independent of iris fibers)
-      ctx.fillStyle = 'rgba(255, 255, 255, 0.72)';
-      ctx.beginPath();
-      ctx.ellipse(
-        irisR * 0.34,
-        -irisR * 0.32,
-        irisR * 0.15,
-        irisR * 0.095,
-        -0.55,
-        0,
-        Math.PI * 2,
-      );
-      ctx.fill();
-
-      ctx.fillStyle = 'rgba(220, 245, 255, 0.35)';
-      ctx.beginPath();
-      ctx.arc(-irisR * 0.26, irisR * 0.3, irisR * 0.055, 0, Math.PI * 2);
-      ctx.fill();
-
-      ctx.restore(); // end iris 3D projection
-
-      // Realistic soft shadow cast by the upper eyelid onto the sclera & iris (tracks the blink!)
-      const lidEdgeY = (cornerY + topCtrlY) * 0.5;
-      const shadowDepth = eyeR * (0.28 + blinkT * 0.34);
-      const lidShadow = ctx.createLinearGradient(cx, lidEdgeY - eyeR * 0.08, cx, lidEdgeY + shadowDepth);
-      lidShadow.addColorStop(0, 'rgba(0, 0, 0, 0.78)');
-      lidShadow.addColorStop(0.55, 'rgba(0, 0, 0, 0.26)');
-      lidShadow.addColorStop(1, 'rgba(0, 0, 0, 0)');
-      ctx.fillStyle = lidShadow;
-      ctx.fillRect(cx - eyeR - 4, cy - eyeR - 4, eyeR * 2 + 8, eyeR * 2 + 8);
-
-      ctx.restore(); // end eyelid & eyeball clip
     }
 
-    // 4. Sleek luminous eyelid rim lines (shows clean closed-lid arc during blink)
+    // 2. Concentric Neon Rings & Interlaced Audio Waveform Rings (4 layered families around the iris)
+    const drawNeonPath = (
+      pts: Point2D[],
+      hue: number,
+      glowW: number,
+      bodyW: number,
+      coreW: number,
+      intensity: number,
+    ) => {
+      traceSmoothSpline(ctx, pts, true);
+      ctx.strokeStyle = `hsla(${hue}, 100%, 56%, ${(0.16 * intensity).toFixed(3)})`;
+      ctx.lineWidth = glowW;
+      ctx.stroke();
+
+      traceSmoothSpline(ctx, pts, true);
+      ctx.strokeStyle = `hsla(${hue}, 98%, 64%, ${(0.64 * intensity).toFixed(3)})`;
+      ctx.lineWidth = bodyW;
+      ctx.stroke();
+
+      traceSmoothSpline(ctx, pts, true);
+      ctx.strokeStyle = `hsla(${(hue + 8) % 360}, 100%, 92%, ${(0.88 * intensity).toFixed(3)})`;
+      ctx.lineWidth = coreW;
+      ctx.stroke();
+    };
+
+    const drawNeonCircle = (
+      radius: number,
+      hue: number,
+      glowW: number,
+      bodyW: number,
+      coreW: number,
+      intensity: number,
+    ) => {
+      ctx.beginPath();
+      ctx.arc(cx, cy, radius, 0, Math.PI * 2);
+      ctx.strokeStyle = `hsla(${hue}, 100%, 54%, ${(0.16 * intensity).toFixed(3)})`;
+      ctx.lineWidth = glowW;
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.arc(cx, cy, radius, 0, Math.PI * 2);
+      ctx.strokeStyle = `hsla(${hue}, 96%, 62%, ${(0.62 * intensity).toFixed(3)})`;
+      ctx.lineWidth = bodyW;
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.arc(cx, cy, radius, 0, Math.PI * 2);
+      ctx.strokeStyle = `hsla(${(hue + 10) % 360}, 100%, 92%, ${(0.84 * intensity).toFixed(3)})`;
+      ctx.lineWidth = coreW;
+      ctx.stroke();
+    };
+
+    const ringSegs = 96;
+    const cascade0 = Math.max(0, this.ringCascade[0]);
+    const cascade1 = Math.max(0, this.ringCascade[1]);
+    const cascade2 = Math.max(0, this.ringCascade[2]);
+    const cascade3 = Math.max(0, this.ringCascade[3]);
+
+    // Inner circular frame rings tightly embracing the cosmic iris
+    drawNeonCircle(irisR * (1.22 + cascade0 * 0.03), primaryHue, 9, 2.8, 1.0, 0.85 + dyn * 0.25);
+    drawNeonCircle(irisR * (1.30 + cascade0 * 0.035), secondaryHue, 8, 2.3, 0.9, 0.78 + dyn * 0.22);
+
+    // Inner interlaced dual waveform rings (4-lobe cardinal diamond crests + 6-lobe harmonic weave)
+    const innerWaveR = irisR * (1.46 + cascade1 * 0.045);
+    const innerAmp = irisR * (0.068 + bass * 0.055 + kick * 0.042 + bassSurge * 0.025);
+    for (let layer = 0; layer < 2; layer++) {
+      const pts: Point2D[] = [];
+      const phase = layer === 0 ? tFlow * 0.55 : -tFlow * 0.45 + Math.PI / 4;
+      const lobes = layer === 0 ? 4 : 8;
+      for (let i = 0; i < ringSegs; i++) {
+        const frac = i / ringSegs;
+        const ang = frac * Math.PI * 2;
+        const band = samplePeriodicBand(frame.freqData, frac, sens, 120, layer * 0.25);
+        // Crisp cardinal 4-point crest accent (top/bottom/left/right peaks matching cosmic-eye.jpeg)
+        const crest = Math.cos(ang * 4) * (layer === 0 ? 0.65 : -0.35);
+        const harmonic = Math.sin(ang * lobes + phase) * 0.48;
+        const r = innerWaveR + (crest + harmonic) * innerAmp + band * irisR * 0.055;
+        pts.push({ x: cx + Math.cos(ang) * r, y: cy + Math.sin(ang) * r });
+      }
+      drawNeonPath(
+        pts,
+        layer === 0 ? primaryHue : secondaryHue,
+        11,
+        3.2,
+        1.15,
+        0.88 + dyn * 0.25,
+      );
+    }
+
+    // Mid-outer clean concentric circle rails
+    drawNeonCircle(irisR * (1.64 + cascade1 * 0.04), secondaryHue, 10, 2.9, 1.05, 0.86 + dyn * 0.24);
+    drawNeonCircle(irisR * (1.76 + cascade2 * 0.045), primaryHue, 11, 3.2, 1.15, 0.92 + dyn * 0.25);
+
+    // Outer undulating twin-strand neon waveform ring (high-energy spectral waves)
+    const outerWaveR = irisR * (1.96 + cascade2 * 0.055);
+    const outerAmp = irisR * (0.072 + mid * 0.055 + bass * 0.045 + snare * 0.038);
+    for (let layer = 0; layer < 2; layer++) {
+      const pts: Point2D[] = [];
+      const phase = layer === 0 ? -tFlow * 0.68 : tFlow * 0.52 + 0.7;
+      for (let i = 0; i < ringSegs; i++) {
+        const frac = i / ringSegs;
+        const ang = frac * Math.PI * 2;
+        const band = samplePeriodicBand(frame.freqData, frac, sens, 130, 0.15 + layer * 0.35);
+        const wave =
+          Math.cos(ang * 4 + (layer === 0 ? 0 : Math.PI / 4)) * 0.58 +
+          Math.sin(ang * 6 + phase) * 0.42;
+        const r = outerWaveR + wave * outerAmp + band * irisR * 0.065;
+        pts.push({ x: cx + Math.cos(ang) * r, y: cy + Math.sin(ang) * r });
+      }
+      drawNeonPath(
+        pts,
+        layer === 0 ? primaryHue : (primaryHue + 28) % 360,
+        12,
+        3.5,
+        1.2,
+        0.92 + dyn * 0.25,
+      );
+    }
+
+    // Outermost framing neon circles (cyan companion + bold secondary outer perimeter ring)
+    drawNeonCircle(irisR * (2.12 + cascade3 * 0.05), primaryHue, 11, 3.1, 1.1, 0.86 + dyn * 0.22);
+    drawNeonCircle(irisR * (2.34 + cascade3 * 0.055), secondaryHue, 12, 3.3, 1.1, 0.84 + dyn * 0.24);
+
+    ctx.restore();
+
+    // 3. The Luminous Circular Cosmic Iris (clipped cleanly to irisR)
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(cx, cy, irisR, 0, Math.PI * 2);
+    ctx.clip();
+
+    // Deep luminous cosmic iris backing (velvet obsidian-blue/theme depth so glowing plasma fibers pop)
+    const irisBg = ctx.createRadialGradient(cx, cy, pupilR * 0.85, cx, cy, irisR);
+    irisBg.addColorStop(0, '#02030a');
+    irisBg.addColorStop(0.42, `hsla(${secondaryHue}, 74%, 14%, 1)`);
+    irisBg.addColorStop(0.78, `hsla(${primaryHue}, 82%, 18%, 1)`);
+    irisBg.addColorStop(0.95, `hsla(${primaryHue}, 92%, 28%, 1)`);
+    irisBg.addColorStop(1, `hsla(${primaryHue}, 95%, 42%, 1)`);
+    ctx.fillStyle = irisBg;
+    ctx.fillRect(cx - irisR - 2, cy - irisR - 2, irisR * 2 + 4, irisR * 2 + 4);
+
+    // 108 Intertwined Swirling Bioluminescent Electric Plasma Iris Tendrils
     ctx.save();
     ctx.globalCompositeOperation = 'lighter';
     ctx.lineCap = 'round';
-    const lidGlowAlpha = 0.24 + dyn * 0.2 + blinkT * 0.26;
-    const lidCoreAlpha = 0.42 + dyn * 0.26 + blinkT * 0.3;
+    const irisSpin = tFlow * 0.045;
+    const pulseWave = tFlow * 2.8;
 
-    // Upper eyelid curve
-    ctx.beginPath();
-    ctx.moveTo(cx - lidHalfW, cornerY);
-    ctx.quadraticCurveTo(cx, topCtrlY, cx + lidHalfW, cornerY);
-    ctx.strokeStyle = `hsla(${irisHue}, 92%, 62%, ${lidGlowAlpha.toFixed(3)})`;
-    ctx.lineWidth = 6.5 + this.smoothBass * 3.5;
-    ctx.stroke();
+    for (let i = 0; i < this.cosmicTendrils.length; i++) {
+      const td = this.cosmicTendrils[i];
+      const frac = ((td.baseAng / (Math.PI * 2)) % 1 + 1) % 1;
+      const band = samplePeriodicBand(frame.freqData, frac, sens, 120, td.layer * 0.25);
 
-    ctx.strokeStyle = `hsla(${(irisHue + 18) % 360}, 100%, 88%, ${lidCoreAlpha.toFixed(3)})`;
-    ctx.lineWidth = 1.65 + blinkT * 0.75;
-    ctx.stroke();
+      const startAng = td.baseAng + irisSpin * (td.layer === 0 ? -0.7 : 1.0);
+      const r0 = pupilR * 0.94;
+      const r1 = irisR * 0.99;
+      const span = r1 - r0;
 
-    // Lower eyelid curve (subtle when open, merges cleanly into the closed crease on blink)
-    if (blinkT < 0.94) {
-      ctx.beginPath();
-      ctx.moveTo(cx - lidHalfW, cornerY);
-      ctx.quadraticCurveTo(cx, botCtrlY, cx + lidHalfW, cornerY);
-      ctx.strokeStyle = `hsla(${irisHue}, 88%, 56%, ${(lidGlowAlpha * 0.55 * (1 - blinkT)).toFixed(3)})`;
-      ctx.lineWidth = 4.2;
+      // Smooth organic neural/plasma curl along 5 control points from pupil to outer limbal ring
+      const pts: Point2D[] = [];
+      const steps = 6;
+      const liveCurl = td.curlAmp * (0.85 + mid * 0.32 + band * 0.25);
+      for (let s = 0; s <= steps; s++) {
+        const u = s / steps;
+        const r = r0 + span * u;
+        const wiggle =
+          Math.sin(u * Math.PI * td.curlFreq + td.phase + tFlow * (td.layer === 0 ? 1.15 : 1.55)) *
+            liveCurl *
+            Math.sin(u * Math.PI) +
+          Math.sin(u * Math.PI * 2.6 - pulseWave + td.phase) * 0.045 * (0.4 + treble * 0.6) * u;
+        const a = startAng + wiggle + td.forkOffset * u * u;
+        pts.push({
+          x: cx + Math.cos(a) * r,
+          y: cy + Math.sin(a) * r,
+        });
+      }
+
+      const tendrilHue =
+        td.layer === 0
+          ? (secondaryHue + Math.sin(td.phase) * 14 + 360) % 360
+          : (primaryHue + Math.cos(td.phase) * 12 + 360) % 360;
+      const energyBoost = 0.55 + band * 0.55 + kick * 0.28;
+
+      // Soft plasma sheath
+      traceSmoothSpline(ctx, pts, false);
+      ctx.strokeStyle = `hsla(${tendrilHue}, 96%, ${td.layer === 0 ? 58 : 66}%, ${Math.min(0.62, (td.layer === 0 ? 0.24 : 0.34) * energyBoost).toFixed(3)})`;
+      ctx.lineWidth = (td.layer === 0 ? 3.2 : 2.6) * td.weight;
       ctx.stroke();
 
-      ctx.strokeStyle = `hsla(${(irisHue + 18) % 360}, 95%, 84%, ${(lidCoreAlpha * 0.5 * (1 - blinkT)).toFixed(3)})`;
-      ctx.lineWidth = 1.15;
+      // Razor-crisp bright filament core
+      traceSmoothSpline(ctx, pts, false);
+      ctx.strokeStyle = `hsla(${(tendrilHue + 10) % 360}, 100%, ${td.layer === 0 ? 82 : 91}%, ${Math.min(0.92, (td.layer === 0 ? 0.44 : 0.62) * energyBoost).toFixed(3)})`;
+      ctx.lineWidth = (td.layer === 0 ? 1.05 : 1.15) * td.weight;
       ctx.stroke();
     }
+
+    // Subtle glowing radial energy halo right around the pupil edge (collarette)
+    const collarette = ctx.createRadialGradient(cx, cy, pupilR * 0.9, cx, cy, pupilR * 1.48);
+    collarette.addColorStop(0, `hsla(${coreTintHue}, 100%, 78%, ${(0.34 + bass * 0.24 + kick * 0.2).toFixed(3)})`);
+    collarette.addColorStop(0.45, `hsla(${primaryHue}, 96%, 56%, ${(0.14 + mid * 0.1).toFixed(3)})`);
+    collarette.addColorStop(1, 'rgba(0, 0, 0, 0)');
+    ctx.fillStyle = collarette;
+    ctx.beginPath();
+    ctx.arc(cx, cy, pupilR * 1.48, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.restore(); // end iris tendrils lighter pass
+    ctx.restore(); // end iris clip
+
+    // 4. Razor-Bright Glowing Limbal Ring framing the Cosmic Iris (iconic signature rim from cosmic-eye.jpeg)
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    drawNeonCircle(irisR, primaryHue, 14 + bass * 6, 4.2 + kick * 1.8, 1.6, 1.0 + kick * 0.2);
+    ctx.restore();
+
+    // 5. The Deep-Space Galaxy Pupil (miniature cosmic nebula, swirling stars, and 1:30-o'clock starburst glint!)
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(cx, cy, pupilR, 0, Math.PI * 2);
+    ctx.clip();
+
+    // Deep pitch-black cosmic void inside the pupil
+    const pupilVoid = ctx.createRadialGradient(cx, cy, pupilR * 0.1, cx, cy, pupilR);
+    pupilVoid.addColorStop(0, '#03030a');
+    pupilVoid.addColorStop(0.68, '#020208');
+    pupilVoid.addColorStop(1, '#000003');
+    ctx.fillStyle = pupilVoid;
+    ctx.fillRect(cx - pupilR - 2, cy - pupilR - 2, pupilR * 2 + 4, pupilR * 2 + 4);
+
+    // Miniature diagonal spiral nebula galaxy cloud swirling slowly inside the pupil
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    ctx.translate(cx, cy);
+    const galRot = -0.62 + tFlow * 0.08;
+    ctx.rotate(galRot);
+
+    const nebHueA = isFixed ? (this.colorSpec.baseHue + 18) % 360 : (secondaryHue + 24) % 360;
+    const nebHueB = isFixed ? (this.colorSpec.baseHue - 14 + 360) % 360 : (primaryHue + 12) % 360;
+    const nebAlpha = 0.24 + mid * 0.18 + kick * 0.12;
+
+    // Two offset diagonal nebula clouds with dark dust rift between them (just like cosmic-eye.jpeg!)
+    const cloud1 = ctx.createRadialGradient(-pupilR * 0.18, -pupilR * 0.06, 0, -pupilR * 0.14, -pupilR * 0.04, pupilR * 0.68);
+    cloud1.addColorStop(0, `hsla(${nebHueA}, 82%, 74%, ${(nebAlpha * 1.1).toFixed(3)})`);
+    cloud1.addColorStop(0.42, `hsla(${nebHueA}, 76%, 46%, ${(nebAlpha * 0.62).toFixed(3)})`);
+    cloud1.addColorStop(1, 'rgba(0, 0, 0, 0)');
+    ctx.fillStyle = cloud1;
+    ctx.beginPath();
+    ctx.ellipse(-pupilR * 0.12, -pupilR * 0.04, pupilR * 0.72, pupilR * 0.34, 0.2, 0, Math.PI * 2);
+    ctx.fill();
+
+    const cloud2 = ctx.createRadialGradient(pupilR * 0.24, pupilR * 0.12, 0, pupilR * 0.2, pupilR * 0.1, pupilR * 0.58);
+    cloud2.addColorStop(0, `hsla(${nebHueB}, 85%, 72%, ${(nebAlpha * 0.92).toFixed(3)})`);
+    cloud2.addColorStop(0.45, `hsla(${secondaryHue}, 72%, 40%, ${(nebAlpha * 0.48).toFixed(3)})`);
+    cloud2.addColorStop(1, 'rgba(0, 0, 0, 0)');
+    ctx.fillStyle = cloud2;
+    ctx.beginPath();
+    ctx.ellipse(pupilR * 0.2, pupilR * 0.12, pupilR * 0.62, pupilR * 0.32, -0.25, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Subtle dark galactic core dust pocket at center-left of the pupil
+    ctx.globalCompositeOperation = 'source-over';
+    const darkCore = ctx.createRadialGradient(-pupilR * 0.06, pupilR * 0.08, 0, -pupilR * 0.06, pupilR * 0.08, pupilR * 0.32);
+    darkCore.addColorStop(0, 'rgba(0, 0, 4, 0.84)');
+    darkCore.addColorStop(0.6, 'rgba(0, 0, 4, 0.35)');
+    darkCore.addColorStop(1, 'rgba(0, 0, 4, 0)');
+    ctx.fillStyle = darkCore;
+    ctx.beginPath();
+    ctx.arc(-pupilR * 0.06, pupilR * 0.08, pupilR * 0.32, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 64 Crisp Miniature Galaxy Stars twinkling inside the pupil
+    ctx.globalCompositeOperation = 'lighter';
+    for (let i = 0; i < this.cosmicPupilStars.length; i++) {
+      const st = this.cosmicPupilStars[i];
+      const r = st.dist * pupilR;
+      const sx = Math.cos(st.ang) * r;
+      const sy = Math.sin(st.ang) * r;
+      const tw = 0.42 + 0.58 * (0.5 + 0.5 * Math.sin(tFlow * 3.1 + st.twinkle));
+      const a = Math.min(1, tw * (0.68 + treble * 0.42));
+      const stHue = st.temp < 0.35 ? primaryHue : st.temp < 0.72 ? 210 : 42;
+      const stSat = st.temp < 0.35 ? 65 : st.temp < 0.72 ? 15 : 70;
+      ctx.fillStyle = `hsla(${stHue}, ${stSat}%, 94%, ${a.toFixed(3)})`;
+      ctx.beginPath();
+      ctx.arc(sx, sy, st.size * (0.85 + treble * 0.25), 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore(); // end rotated galaxy pupil
+
+    // Soft velvety shadow right along the inner pupil rim so the galaxy feels recessed inside the iris
+    const pupilRim = ctx.createRadialGradient(cx, cy, pupilR * 0.74, cx, cy, pupilR);
+    pupilRim.addColorStop(0, 'rgba(0, 0, 0, 0)');
+    pupilRim.addColorStop(0.75, 'rgba(0, 0, 0, 0.45)');
+    pupilRim.addColorStop(1, 'rgba(0, 0, 0, 0.92)');
+    ctx.fillStyle = pupilRim;
+    ctx.fillRect(cx - pupilR - 2, cy - pupilR - 2, pupilR * 2 + 4, pupilR * 2 + 4);
+
+    ctx.restore(); // end pupil clip
+
+    // 6. Signature Radiant 4-Point Diamond Starburst Catchlight (at ~1:30 o'clock on the upper-right pupil edge)
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    const glintX = cx + pupilR * 0.48;
+    const glintY = cy - pupilR * 0.5;
+    const glintPulse = 1 + kick * 0.45 + snare * 0.35 + treble * 0.25;
+    const glintHaloR = pupilR * (0.38 + kick * 0.12);
+
+    const glintHalo = ctx.createRadialGradient(glintX, glintY, 0, glintX, glintY, glintHaloR);
+    glintHalo.addColorStop(0, 'rgba(255, 255, 255, 0.98)');
+    glintHalo.addColorStop(0.22, `hsla(${primaryHue}, 90%, 84%, 0.65)`);
+    glintHalo.addColorStop(0.55, `hsla(${primaryHue}, 92%, 58%, 0.2)`);
+    glintHalo.addColorStop(1, 'rgba(0, 0, 0, 0)');
+    ctx.fillStyle = glintHalo;
+    ctx.beginPath();
+    ctx.arc(glintX, glintY, glintHaloR, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Razor-sharp 4-point diamond starburst flare
+    const spikeV = pupilR * 0.42 * glintPulse;
+    const spikeH = pupilR * 0.36 * glintPulse;
+    const spikeW = Math.max(1.8, pupilR * 0.045);
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.96)';
+    ctx.beginPath();
+    ctx.moveTo(glintX, glintY - spikeV);
+    ctx.quadraticCurveTo(glintX + spikeW * 0.45, glintY - spikeW * 0.45, glintX + spikeH, glintY);
+    ctx.quadraticCurveTo(glintX + spikeW * 0.45, glintY + spikeW * 0.45, glintX, glintY + spikeV);
+    ctx.quadraticCurveTo(glintX - spikeW * 0.45, glintY + spikeW * 0.45, glintX - spikeH, glintY);
+    ctx.quadraticCurveTo(glintX - spikeW * 0.45, glintY - spikeW * 0.45, glintX, glintY - spikeV);
+    ctx.closePath();
+    ctx.fill();
+
+    // Bright diamond-white pinpoint core
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath();
+    ctx.arc(glintX, glintY, Math.max(2.2, pupilR * 0.068), 0, Math.PI * 2);
+    ctx.fill();
 
     ctx.restore();
   }

@@ -187,7 +187,7 @@ export const VISUALIZER_MODES: VisualizerOption[] = [
     id: 'all-seeing-eye',
     collection: 'Retro Art',
     name: 'Cosmic Eye',
-    description: 'Animated 3D surreal eye that looks around, blinks, and dilates to the beat',
+    description: 'Glowing cosmic iris with electric plasma tendrils, galaxy pupil, and neon waveform rings',
   },
   {
     id: 'alchemy',

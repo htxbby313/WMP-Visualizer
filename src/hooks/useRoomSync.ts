@@ -15,6 +15,7 @@ export interface RoomStatePatch {
 
 interface UseRoomSyncOptions {
   roomId: string | null;
+  guildId?: string | null;
   displayName: string;
   avatarUrl?: string;
   source: 'discord' | 'web';
@@ -24,6 +25,7 @@ interface UseRoomSyncOptions {
 
 export function useRoomSync({
   roomId,
+  guildId,
   displayName,
   avatarUrl,
   source,
@@ -59,7 +61,7 @@ export function useRoomSync({
     const connect = () => {
       if (closed) return;
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const inDiscord = isRunningInsideDiscord();
+      const inDiscord = source === 'discord' || isRunningInsideDiscord();
       const wsPath = inDiscord && reconnectAttempt % 2 === 1 ? '/.proxy/ws/room' : '/ws/room';
       const url = `${proto}//${window.location.host}${wsPath}`;
 
@@ -83,6 +85,7 @@ export function useRoomSync({
           JSON.stringify({
             type: 'room:join',
             roomId,
+            guildId: guildId || undefined,
             name: displayName,
             avatarUrl,
             source,
@@ -156,7 +159,7 @@ export function useRoomSync({
         wsRef.current = null;
       }
     };
-  }, [roomId, displayName, avatarUrl, source]);
+  }, [roomId, guildId, displayName, avatarUrl, source]);
 
   const publishUpdate = useCallback((patch: RoomStatePatch) => {
     if (isApplyingRemoteRef.current) return;
